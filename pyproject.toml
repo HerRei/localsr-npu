@@ -1,0 +1,96 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "localsr-npu"
+dynamic = ["version"]
+description = "LocalSR's Neural Engine upscaling as a library: Spandrel checkpoints through Core ML on Apple silicon, checked against PyTorch."
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "LICENSE-EXCEPTIONS", "src/localsr_npu/_pulse/NOTICE.md"]
+authors = [{ name = "Hermes Reisner" }]
+requires-python = ">=3.11"
+keywords = ["super-resolution", "upscaling", "core-ml", "neural-engine", "apple-silicon", "spandrel"]
+classifiers = [
+    # Keeps an accidental upload off PyPI: publishing is a separate decision.
+    "Private :: Do Not Upload",
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.4",
+    "spandrel>=0.4.2,<0.5",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+# Core ML on macOS: conversion (coremltools) and the GIL-releasing runner (PyObjC).
+coreml = [
+    "coremltools>=9.0; sys_platform == 'darwin'",
+    "pyobjc-framework-CoreML>=10; sys_platform == 'darwin'",
+    "tqdm",
+]
+# read_frames, probe and upscale_clip.
+video = ["av>=14"]
+# tqdm: the conversion tests stub coremltools but keep its progress-bar lock.
+test = ["pytest>=8", "tqdm"]
+dev = ["localsr-npu[coreml,video,test]", "ruff>=0.15"]
+
+[project.urls]
+Homepage = "https://localsr.com"
+"LocalSR source" = "https://github.com/HerRei/local-upscale"
+
+[tool.hatch.version]
+path = "src/localsr_npu/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/localsr_npu"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/localsr_npu",
+    "tests",
+    "bench",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE",
+    "LICENSE-EXCEPTIONS",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "coreml: converts and runs real Core ML programs (macOS on Apple silicon only)",
+    "app: compares with the LocalSR app's own video path (needs LOCALSR_APP_SRC)",
+]
+filterwarnings = [
+    # coremltools warns about every torch release it has not been tested with.
+    "ignore:Torch version .* has not been tested with coremltools:UserWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# LocalSR's rule set, so the code copied from it stays as it is there.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["localsr_npu"]
