@@ -170,7 +170,7 @@ def test_a_frame_is_upscaled_through_core_ml(tmp_path, cache, monkeypatch):
         output = up.upscale(frame)
         assert output.shape == (96, 128, 3) and output.dtype == np.uint8
         assert output.flags.c_contiguous
-        assert up.backend == "mps+coreml"
+        assert up.backend == ("mps+coreml" if torch.backends.mps.is_available() else "cpu+coreml")
         assert up.compute_unit in {NEURAL_ENGINE, CORE_ML_GPU}
         # The Core ML route keeps an FP32 PyTorch reference for the gate.
         assert up.precision == torch.float32

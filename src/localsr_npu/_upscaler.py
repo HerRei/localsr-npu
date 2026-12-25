@@ -191,6 +191,8 @@ def _resolve_route(
     if lower == "auto":
         if torch.backends.mps.is_available():
             return torch.device("mps"), None, bool(neural_engine), True
+        if neural_engine and _coreml.coreml_available() and not _coreml._coreml_disabled():
+            return torch.device("cpu"), None, True, True
         if (
             neural_engine
             and architecture in _onnx.NPU_ARCHITECTURES
