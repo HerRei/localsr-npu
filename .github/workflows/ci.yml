@@ -8,31 +8,47 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: localsr-npu-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_CACHE_DIR: "1"
+  # Some hosted Windows Azure Xeon runners expose AMX in CPUID with no tile palette,
+  # causing oneDNN AMX bf16 kernels to fault with 0xC000001D.
+  ONEDNN_MAX_CPU_ISA: AVX512_CORE_BF16
+
 jobs:
   lint-and-build:
     name: Lint & Build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-      - name: Install lint tools
-        run: uv venv && uv pip install ruff
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install lint and build tools
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip ruff build
       - name: Ruff check
-        run: uv run ruff check src tests bench
+        run: .venv/bin/python -m ruff check src tests bench
       - name: Ruff format check
-        run: uv run ruff format --check src tests bench
+        run: .venv/bin/python -m ruff format --check src tests bench
       - name: Build wheel and sdist
         run: |
-          uv build
-          uv run python -c "
+          .venv/bin/python -m build
+          .venv/bin/python -c "
           import zipfile, glob
           wheels = glob.glob('dist/*.whl')
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
-          assert 'localsr_npu/_npu_int8_qparams.json' in names, names
+          for expected in ('localsr_npu/_mps_quantise.py', 'localsr_npu/_npu_int8_qparams.json'):
+              assert expected in names, (expected, names)
           assert 'localsr_npu/_pulse/NOTICE.md' in names or any('NOTICE.md' in n for n in names), names
           "
 
@@ -56,23 +72,39 @@ jobs:
             extras: "directml,image,video,test"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - name: Set up Python ${{ matrix.python }}
-        run: uv python install ${{ matrix.python }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
       - name: Install dependencies
         shell: bash
         run: |
-          uv venv --python ${{ matrix.python }}
-          if [[ "${{ matrix.os }}" == ubuntu-* || "${{ matrix.os }}" == windows-* ]]; then
-            uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-            uv pip install -e ".[${{ matrix.extras }}]" --extra-index-url https://download.pytorch.org/whl/cpu
+          python -m venv .venv
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
+            PY=".venv/Scripts/python.exe"
           else
-            uv pip install -e ".[${{ matrix.extras }}]"
+            PY=".venv/bin/python"
           fi
+          "$PY" -m pip install --upgrade pip
+          if [[ "${{ matrix.os }}" == ubuntu-* || "${{ matrix.os }}" == windows-* ]]; then
+            "$PY" -m pip install "torch>=2.4,<2.16" torchvision --index-url https://download.pytorch.org/whl/cpu
+          fi
+          "$PY" -m pip install -e ".[${{ matrix.extras }}]"
       - name: Show detected devices
         shell: bash
-        run: uv run localsr-npu devices
+        run: |
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
+            .venv/Scripts/python.exe -m localsr_npu devices
+          else
+            .venv/bin/python -m localsr_npu devices
+          fi
       - name: Run pytest
         shell: bash
-        run: uv run pytest
+        run: |
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
+            .venv/Scripts/python.exe -m pytest
+          else
+            .venv/bin/python -m pytest
+          fi

@@ -45,7 +45,9 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.26",
-    "torch>=2.4",
+    # coremltools 9.0 and TorchScript ONNX export require torch.jit.trace (removed in 2.16).
+    "torch>=2.4,<2.16",
+    "torchvision>=0.19",
     "spandrel>=0.4.2,<0.5",
     "safetensors>=0.4",
 ]
