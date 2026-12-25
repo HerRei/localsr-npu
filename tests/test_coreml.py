@@ -957,6 +957,7 @@ def test_esrgan_traces_small_while_converting_the_target_shape(tmp_path, monkeyp
             Path(path).mkdir()
 
     def convert(traced, **options):
+        calls["traced"] = traced
         calls.update(options)
         return Converted()
 
@@ -983,14 +984,17 @@ def test_esrgan_traces_small_while_converting_the_target_shape(tmp_path, monkeyp
             self.seen_shapes = []
 
         def forward(self, x):
-            self.seen_shapes.append(tuple(int(d) for d in x.shape))
+            self.seen_shapes.append(
+                tuple(d.node.hint if hasattr(d, "node") else int(d) for d in x.shape)
+            )
             return self.conv(x)
 
     esrgan_net = RecordingNet().eval()
     esrgan_program = coreml_runtime._Program(tmp_path, "ESRGAN", "abc", (576, 576))
     esrgan_program.ensure_compiled(esrgan_net, 3)
-    assert len(esrgan_net.seen_shapes) == 1
-    assert esrgan_net.seen_shapes[0][2] == esrgan_net.seen_shapes[0][3] <= 32
+    traced_shapes = esrgan_net.seen_shapes or [tuple(calls["traced"].example_inputs[0][0].shape)]
+    assert len(traced_shapes) == 1
+    assert traced_shapes[0][2] == traced_shapes[0][3] <= 32
     assert calls["inputs"][0]["shape"] == (1, 3, 576, 576)
     assert coreml_runtime.RECIPE_VERSION == 1
 
@@ -998,7 +1002,8 @@ def test_esrgan_traces_small_while_converting_the_target_shape(tmp_path, monkeyp
     fbcnn_net = RecordingNet().eval()
     fbcnn_program = coreml_runtime._Program(tmp_path, "FBCNN", "def", (128, 128))
     fbcnn_program.ensure_compiled(fbcnn_net, 3)
-    assert fbcnn_net.seen_shapes == [(1, 3, 128, 128)]
+    fbcnn_shapes = fbcnn_net.seen_shapes or [tuple(calls["traced"].example_inputs[0][0].shape)]
+    assert fbcnn_shapes == [(1, 3, 128, 128)]
 
 
 def test_span_whole_frame_1080p_traces_small_while_converting_target_shape(tmp_path, monkeypatch):
@@ -1009,6 +1014,7 @@ def test_span_whole_frame_1080p_traces_small_while_converting_target_shape(tmp_p
             Path(path).mkdir()
 
     def convert(traced, **options):
+        calls["traced"] = traced
         calls.update(options)
         return Converted()
 
@@ -1035,14 +1041,17 @@ def test_span_whole_frame_1080p_traces_small_while_converting_target_shape(tmp_p
             self.seen_shapes = []
 
         def forward(self, x):
-            self.seen_shapes.append(tuple(int(d) for d in x.shape))
+            self.seen_shapes.append(
+                tuple(d.node.hint if hasattr(d, "node") else int(d) for d in x.shape)
+            )
             return self.conv(x)
 
     span_net = RecordingSpanNet().eval()
     span_program = coreml_runtime._Program(tmp_path, "SPAN", "span1080p", (1152, 1984))
     span_program.ensure_compiled(span_net, 3)
-    assert len(span_net.seen_shapes) == 1
-    assert span_net.seen_shapes[0][2] == span_net.seen_shapes[0][3] <= 32
+    span_shapes = span_net.seen_shapes or [tuple(calls["traced"].example_inputs[0][0].shape)]
+    assert len(span_shapes) == 1
+    assert span_shapes[0][2] == span_shapes[0][3] <= 32
     assert calls["inputs"][0]["shape"] == (1, 3, 1152, 1984)
     assert coreml_runtime.RECIPE_VERSION == 1
 
@@ -1184,8 +1193,8 @@ def test_shuffle_esrgan_trace_has_no_size_arithmetic(tmp_path, monkeypatch):
     program = coreml_runtime._Program(tmp_path, "ESRGAN", "shuffle", (64, 64))
     program.trace_shape = (16, 16)
     program.ensure_compiled(network, 3)
-    assert "aten::Int" not in seen["graph"]
-    assert "aten::remainder" not in seen["graph"]
+    for forbidden in ("aten::Int", "aten::remainder", "sym_size", "aten.pad", "aten.slice"):
+        assert forbidden not in seen["graph"]
     assert "forward" not in vars(network)  # the shortcut is gone after the trace
     # The shortcut computes the same output as the real forward pass on an aligned shape.
     sample = torch.rand(1, 3, 16, 16)
@@ -1200,7 +1209,7 @@ def test_shuffle_esrgan_trace_has_no_size_arithmetic(tmp_path, monkeypatch):
     odd = coreml_runtime._Program(tmp_path, "ESRGAN", "shuffle-odd", (65, 65))
     odd.trace_shape = (65, 65)
     odd.ensure_compiled(network, 3)
-    assert "aten::remainder" in seen["graph"]
+    assert "aten::remainder" in seen["graph"] or "aten.pad" in seen["graph"]
 
 
 def test_coreml_gate_version_invalidates_stale_v1_verdicts(tmp_path, monkeypatch):
@@ -1392,3 +1401,54 @@ def test_coreml_reprobes_once_after_speed_rejection_expires_by_uses_or_age(tmp_p
     for _ in range(25):
         run(bad)
     assert loads == []
+
+
+@pytest.mark.skipif(not coreml_available(), reason="needs Core ML on Apple silicon")
+def test_torch_export_mode_converts_small_trace_and_nafnet_in_child_process(tmp_path, monkeypatch):
+    from spandrel.architectures.NAFNet import NAFNet
+    from spandrel.architectures.SPAN import SPAN
+
+    monkeypatch.setenv("LOCALSR_COREML_EXPORT", "export")
+    monkeypatch.setattr(coreml_runtime, "default_cache_directory", lambda: tmp_path)
+    monkeypatch.setattr(
+        coreml_runtime._CoreMLImage,
+        "_time",
+        staticmethod(lambda function, synchronize=None, repeats=2, warm=False: 1.0),
+    )
+
+    torch.manual_seed(0)
+    span_net = SPAN(num_in_ch=3, num_out_ch=3, feature_channels=8, upscale=2).eval()
+    with torch.no_grad():
+        for p in span_net.parameters():
+            p.mul_(0.3)
+    span_desc = spandrel.ModelLoader().load_from_state_dict(span_net.state_dict()).eval()
+    converted = CoreMLImageDescriptor(
+        span_desc, units=(NEURAL_ENGINE, CORE_ML_GPU), identity="span-export-wf"
+    )
+    converted.prepare_tiles(16, 4, frame=(40, 68))
+    sample = image(40, 68)[None]
+    output = converted(sample)
+    expected = padded_reference(span_desc, sample, (48, 80))
+    assert float(torch.mean((output.clamp(0, 1) - expected.clamp(0, 1)) ** 2)) < 1e-4
+    assert converted.model.active_unit in {NEURAL_ENGINE, CORE_ML_GPU}
+
+    # Exercise child-process .pt2 ExportedProgram save/load + NAFNet alias op handling.
+    naf = NAFNet(
+        img_channel=3, width=8, middle_blk_num=1, enc_blk_nums=[1], dec_blk_nums=[1]
+    ).eval()
+    naf_desc = spandrel.ImageModelDescriptor(
+        naf,
+        state_dict=naf.state_dict(),
+        architecture=SimpleNamespace(name="NAFNet"),
+        purpose="SR",
+        tags=[],
+        supports_half=True,
+        supports_bfloat16=True,
+        scale=1,
+        input_channels=3,
+        output_channels=3,
+    )
+    raw_naf = coreml_runtime._RawImage(naf_desc).eval()
+    prog = coreml_runtime._Program(tmp_path, "NAFNet", "naf-pt2", (32, 32))
+    prog.compile_in_child(raw_naf, 3)
+    assert (prog.compiled / "coremldata.bin").exists()

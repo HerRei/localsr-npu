@@ -53,7 +53,7 @@ def test_the_public_names():
         "read_frames",
         "upscale_clip",
     }
-    assert localsr_npu.__version__ == "0.2.0"
+    assert localsr_npu.__version__ == "0.2.1"
 
 
 def test_a_frame_is_upscaled_on_the_cpu(tmp_path, cache):

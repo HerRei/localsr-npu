@@ -263,3 +263,25 @@ def test_rejected_int8_graph_falls_back_to_fp16_npu_in_the_same_call(monkeypatch
     assert wrapped.active_unit == "INTEL_NPU_FP16"
     assert not wrapped.using_cpu_fallback
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_quantize_graph_supports_dynamo_torch_export_onnx(monkeypatch):
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
+
+    monkeypatch.setenv("LOCALSR_ONNX_DYNAMO", "1")
+    desc = _pulse_descriptor()
+    image = torch.rand(1, 3, 32, 32)
+    params = _calibrate(desc.model, image)
+    graph = _export(desc, 32)
+    quantized = _npu_int8.quantize_graph(graph, params)
+    nodes = onnx.load_from_string(quantized).graph.node
+    assert sum(n.op_type == "QuantizeLinear" for n in nodes) == 4
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    got = ort.InferenceSession(
+        quantized, sess_options=options, providers=["CPUExecutionProvider"]
+    ).run(None, {"image": image.numpy()})[0]
+    want = _fake_quant_reference(desc.model, params, image)
+    assert np.max(np.abs(got - want)) < 1e-4

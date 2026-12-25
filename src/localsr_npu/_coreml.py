@@ -131,6 +131,7 @@ GATE_VERSION = 2
 CACHE_ENV = "LOCALSR_COREML_CACHE"
 DISABLE_ENV = "LOCALSR_DISABLE_COREML"
 FORCE_ENV = "LOCALSR_FORCE_COREML"
+EXPORT_ENV = "LOCALSR_COREML_EXPORT"
 CACHE_FOLDER = ("Library", "Caches", "localsr-npu", "coreml")
 
 COMPACT_AUTO_SCALE = 4
@@ -630,11 +631,74 @@ def _run_converter(traced: Path, staging: Path, shape: tuple[int, int], channels
     raise RuntimeError(reason)
 
 
+def _use_torch_export() -> bool:
+    """Use ``torch.export`` on PyTorch 2.16+ (where ``torch.jit.trace`` was removed),
+    or when ``LOCALSR_COREML_EXPORT=export`` is set."""
+    mode = os.environ.get(EXPORT_ENV, "auto").strip().lower()
+    if mode == "export":
+        return True
+    if mode == "jit":
+        return False
+    return not callable(getattr(torch.jit, "trace", None))
+
+
+_COREML_OPS_REGISTERED = False
+
+
+def _register_coreml_torch_ops() -> None:
+    """Teach coremltools 9.0 about no-op ATen ``alias`` nodes from ``run_decompositions({})``."""
+    global _COREML_OPS_REGISTERED
+    if _COREML_OPS_REGISTERED:
+        return
+    with contextlib.suppress(ImportError, AttributeError):
+        from coremltools.converters.mil.frontend.torch import register_torch_op
+
+        @register_torch_op(override=True)
+        def alias(context, node):
+            context.add(context[node.inputs[0]], torch_name=node.name)
+
+        _COREML_OPS_REGISTERED = True
+
+
+def _export_program(
+    source: torch.nn.Module,
+    example: torch.Tensor,
+    target_shape: tuple[int, int] | None,
+):
+    """Capture ``source`` with ``torch.export.export``, keeping spatial axes symbolic when
+    tracing at a small proxy shape for a larger ``target_shape``."""
+    trace_h, trace_w = int(example.shape[-2]), int(example.shape[-1])
+    dynamic_axes: dict[int, object] = {}
+    if target_shape is not None and (trace_h, trace_w) != target_shape:
+        target_h, target_w = int(target_shape[0]), int(target_shape[1])
+        # Keep unit >= 2 so PyTorch's 0/1 symbolic specialization never freezes trace_h == stride.
+        even = all(s % 2 == 0 for s in (trace_h, trace_w, target_h, target_w))
+        stride = 2 if even and min(trace_h, trace_w, target_h, target_w) >= 4 else 1
+        if trace_h != target_h:
+            h_unit = torch.export.Dim(
+                "height_unit",
+                min=min(trace_h, target_h) // stride,
+                max=max(trace_h, target_h) // stride,
+            )
+            dynamic_axes[2] = stride * h_unit if stride > 1 else h_unit
+        if trace_w != target_w:
+            w_unit = torch.export.Dim(
+                "width_unit",
+                min=min(trace_w, target_w) // stride,
+                max=max(trace_w, target_w) // stride,
+            )
+            dynamic_axes[3] = stride * w_unit if stride > 1 else w_unit
+    dynamic_shapes = (dynamic_axes,) if dynamic_axes else None
+    exported = torch.export.export(source, (example,), dynamic_shapes=dynamic_shapes)
+    return exported.run_decompositions({})
+
+
 def _convert_traced(traced, input_channels: int, shape: tuple[int, int], staging: Path) -> None:
-    """Convert a traced graph into the compiled program ``staging/model.mlmodelc``."""
+    """Convert a traced or exported graph into the compiled program ``staging/model.mlmodelc``."""
     import coremltools as ct
     import tqdm
 
+    _register_coreml_torch_ops()
     tqdm.tqdm.set_lock(threading.RLock())
     program = ct.convert(
         traced,
@@ -657,7 +721,10 @@ def convert_main(argv: list[str]) -> int:
     """The converter child (``--coreml-convert``)."""
     traced_path, staging, height, width, channels = argv
     try:
-        traced = torch.jit.load(traced_path)
+        if str(traced_path).endswith(".pt2"):
+            traced = torch.export.load(traced_path)
+        else:
+            traced = torch.jit.load(traced_path)
         _convert_traced(traced, int(channels), (int(height), int(width)), Path(staging))
     except Exception as error:  # noqa: BLE001
         import traceback
@@ -932,6 +999,8 @@ class _Program:
             trace_shape = self._trace_shape()
             example = torch.rand(1, input_channels, *trace_shape)
             with self._static_shuffle(source, trace_shape):
+                if _use_torch_export():
+                    return _export_program(source, example, self.shape)
                 return torch.jit.trace(source, example, check_trace=False)
 
     def _install(self, staging: Path) -> None:
@@ -986,12 +1055,18 @@ class _Program:
         staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=self.directory.parent))
         try:
             started = time.perf_counter()
-            traced_path = staging / "traced.pt"
             traced = self._traced(source, input_channels)
-            torch.jit.save(traced, str(traced_path))
+            exported_pt2 = hasattr(torch, "export") and isinstance(
+                traced, torch.export.ExportedProgram
+            )
+            traced_path = staging / ("traced.pt2" if exported_pt2 else "traced.pt")
+            if exported_pt2:
+                torch.export.save(traced, str(traced_path))
+            else:
+                torch.jit.save(traced, str(traced_path))
             del traced
             _run_converter(traced_path, staging, self.shape, input_channels)
-            for name in ("traced.pt", "converter.log"):
+            for name in ("traced.pt", "traced.pt2", "converter.log"):
                 (staging / name).unlink(missing_ok=True)
             self._install(staging)
             logger.info(

@@ -690,20 +690,48 @@ class _OnnxImage(torch.nn.Module):
     def _export_raw(self, image: torch.Tensor) -> bytes:
         import onnx
 
-        buffer = io.BytesIO()
         source = _RawImage(self._descriptor)
+        dynamo_pref = os.environ.get("LOCALSR_ONNX_DYNAMO", "auto").strip().lower()
         with torch.inference_mode(False), torch.no_grad():
             sample = image.detach().clone()
-            torch.onnx.export(
-                source,
-                (sample,),
-                buffer,
-                input_names=["image"],
-                output_names=["restored"],
-                opset_version=20,
-                dynamo=False,
-                external_data=False,
-            )
+            buffer = io.BytesIO()
+            if dynamo_pref == "1":
+                torch.onnx.export(
+                    source,
+                    (sample,),
+                    buffer,
+                    input_names=["image"],
+                    output_names=["restored"],
+                    opset_version=18,
+                    dynamo=True,
+                    external_data=False,
+                )
+            else:
+                try:
+                    torch.onnx.export(
+                        source,
+                        (sample,),
+                        buffer,
+                        input_names=["image"],
+                        output_names=["restored"],
+                        opset_version=20,
+                        dynamo=False,
+                        external_data=False,
+                    )
+                except (AttributeError, NotImplementedError, TypeError):
+                    if dynamo_pref == "0":
+                        raise
+                    buffer = io.BytesIO()
+                    torch.onnx.export(
+                        source,
+                        (sample,),
+                        buffer,
+                        input_names=["image"],
+                        output_names=["restored"],
+                        opset_version=18,
+                        dynamo=True,
+                        external_data=False,
+                    )
         graph = buffer.getvalue()
         onnx.checker.check_model(graph)
         return graph

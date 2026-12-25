@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.1
+
+PyTorch 2.16 compatibility via `torch.export.ExportedProgram`.
+
+- **Core ML (`_coreml.py`):** Automatically switches from `torch.jit.trace` / `.pt` to
+  `torch.export.export` (`ExportedProgram`) / `.pt2` on PyTorch 2.16+ (where `torch.jit.trace`
+  was removed) or when `LOCALSR_COREML_EXPORT=export` is set, preserving dynamic spatial
+  dimensions for `SMALL_TRACE_ARCHITECTURES` (`SPAN`, `ESRGAN`, `RealESRGAN Compact`),
+  child-process `.pt2` conversion, and registering ATen `alias` identity ops in
+  `coremltools 9.0` for `FBCNN` and `NAFNet`.
+- **ONNX & Intel NPU INT8 (`_onnx.py`, `_npu_int8.py`):** Added automatic fallback to
+  `torch.onnx.export(..., dynamo=True)` (or opt-in via `LOCALSR_ONNX_DYNAMO=1`) and
+  weight-initializer matching in `quantize_graph` so W8A8 INT8 PULSE graphs build
+  identically from both TorchScript and `torch.export` ONNX graphs.
+- **Packaging & CI (`pyproject.toml`, `ci.yml`):** Removed the `torch<2.16` ceiling and
+  expanded GitHub Actions CI to test both PyTorch 2.15 and PyTorch 2.16 across macOS,
+  Linux, and Windows.
+
 ## 0.2.0
 
 Cross-platform NPU and ONNX accelerator release, bringing the library to parity with

@@ -12,7 +12,7 @@ from localsr_npu._cli import main
 def test_cli_devices_json(capsys):
     assert main(["devices", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["version"] == "0.2.0"
+    assert payload["version"] == "0.2.1"
     assert isinstance(payload["npu_available"], bool)
     assert any(d["id"] == "cpu" for d in payload["devices"])
 

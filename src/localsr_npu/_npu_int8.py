@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -75,6 +76,9 @@ def qparams_for(module, architecture: str) -> dict | None:
     return _table().get("models", {}).get(weights_fingerprint(module))
 
 
+_BODY_WEIGHT_RE = re.compile(r"(?:^|\.)body\.(\d+)\.conv(\d+)\.weight$")
+
+
 def _base_name(name: str) -> str:
     """Node name without the export wrapper's module prefix ("/model/body/..." -> "/body/...")."""
     for marker in ("/body/", "/stem/", "/head/", "/base/"):
@@ -82,6 +86,19 @@ def _base_name(name: str) -> str:
         if index >= 0:
             return name[index:]
     return name
+
+
+def _conv_key(node) -> str:
+    """Canonical PULSE scale-table key for a Conv node across TorchScript and torch.export ONNX."""
+    base = _base_name(node.name)
+    if base.startswith("/body/"):
+        return base
+    if len(node.input) >= 2:
+        match = _BODY_WEIGHT_RE.search(node.input[1])
+        if match:
+            block_idx, conv_idx = match.groups()
+            return f"/body/body.{block_idx}/conv{conv_idx}/Conv"
+    return base
 
 
 def quantize_graph(graph: bytes, params: dict) -> bytes:
@@ -92,7 +109,7 @@ def quantize_graph(graph: bytes, params: dict) -> bytes:
 
     model = onnx.load_from_string(graph)
     inits = {init.name: init for init in model.graph.initializer}
-    convs = {_base_name(node.name): node for node in model.graph.node if node.op_type == "Conv"}
+    convs = {_conv_key(node): node for node in model.graph.node if node.op_type == "Conv"}
     entries = params["convs"]
     missing = [name for name in entries if name not in convs]
     if missing:
