@@ -45,11 +45,11 @@
       "ane_backend": "mps+coreml",
       "ane_compute_unit": "CPU_AND_NE",
       "cold_first_frame_s": 19.787,
-      "ane_median_ms": 900.49,
-      "ane_fps": 1.11,
+      "ane_median_ms": 885.29,
+      "ane_fps": 1.13,
       "mps_median_ms": 1051.04,
       "mps_fps": 0.95,
-      "ane_vs_mps_speedup": 1.17,
+      "ane_vs_mps_speedup": 1.19,
       "ane_vs_cpu_fp32_psnr_db": 53.53
     },
     {

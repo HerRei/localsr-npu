@@ -16,9 +16,11 @@ and Windows DirectML GPUs.
   - Scoped sustained-video Neural Engine routing for 4x RealESRGAN Compact and the 1x
     Faces NAFNet checkpoint (`_ChannelLayerNorm`).
   - Child-process Core ML conversion (`_child.py` with `sys.frozen` fallback), optional
-    `background_compile=True`, fast warm first-tile gate, cached `(path, size, mtime_ns)`
-    SHA-256 checkpoint identities, and LocalSR's PyTorch inference optimizations
-    (`_fast_cnn.py`, `_restore_kernels.py`).
+    `background_compile=True`, dual-runner Neural Engine tile overlap (`batch_lanes` /
+    `_NeuralEngineAhead`) for multi-tile photos, runtime-compiled Metal 8-bit tile
+    quantization (`_mps_quantise.py`), unpadded edge tiles on `DAT` models, fast warm
+    first-tile gate, cached `(path, size, mtime_ns)` SHA-256 checkpoint identities, and
+    LocalSR's PyTorch inference optimizations (`_fast_cnn.py`, `_restore_kernels.py`).
 - **Intel Core Ultra NPU and ONNX backends (`[openvino]` / `[intel-npu]`, `[directml]`):**
   - OpenVINO plugin execution provider discovery and execution (`_openvino.py`, `_onnx.py`)
     for Intel AI Boost NPUs (`INTEL_NPU_FP16`) and Intel GPUs on Linux and Windows x86_64.
@@ -27,9 +29,10 @@ and Windows DirectML GPUs.
     with automatic same-call fallback to the FP16 NPU graph when an input fails the 45 dB
     first-tile gate.
   - Isolated child-process NPU graph compilation and GPU preflight crash guards
-    (`_gpu_guard.py`), per-tile watchdog and cold-job spot re-gate on OpenVINO GPUs, a
-    128 px default tile ceiling on integrated OpenVINO GPUs, and Windows DirectX 12
-    adapter enumeration for DirectML (`_windows_adapters.py`).
+    (`_gpu_guard.py`, with Windows Job Object member-handle draining in `_child.py`),
+    per-tile watchdog and cold-job spot re-gate on OpenVINO GPUs, a 128 px default tile
+    ceiling on integrated OpenVINO GPUs, and Windows DirectX 12 adapter enumeration for
+    DirectML (`_windows_adapters.py`).
   - `localsr_npu.devices()` and `AcceleratorInfo` to inspect detected NPUs, GPUs and CPU.
 - **Video, CLI and CI:**
   - Fixed a PyAV `frame.side_data` reference-cycle memory leak in `read_frames` by reading

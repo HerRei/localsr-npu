@@ -13,9 +13,16 @@ import torch
 import torch.nn.functional as F
 from fakes import FakeProgram
 
+from localsr_npu import Upscaler
 from localsr_npu import _coreml as coreml_runtime
 from localsr_npu._coreml import NEURAL_ENGINE, CoreMLImageDescriptor
-from localsr_npu._frames import _quantise_8bit, effective_halo, process_frame
+from localsr_npu._frames import (
+    _quantise_8bit,
+    _quantises_like_cpu,
+    effective_halo,
+    process_frame,
+)
+from localsr_npu._mps_quantise import quantise_core, quantise_core_hwc
 from localsr_npu._video import _prefetch
 
 
@@ -254,3 +261,144 @@ def test_prefetch_stops_its_producer_when_the_consumer_stops():
     assert next(frames) == 0
     frames.close()
     assert closed.is_set() and len(produced) < 10
+
+
+def _dat_to_u8(output: torch.Tensor) -> np.ndarray:
+    return output.clamp(0, 1).mul(255).round().byte()[0].permute(1, 2, 0).numpy()
+
+
+def _plain_dat_tiles(net, pixels: np.ndarray, tile: int, halo: int, scale: int) -> np.ndarray:
+    h, w, _ = pixels.shape
+    out = np.empty((h * scale, w * scale, 3), dtype=np.uint8)
+    source = torch.from_numpy(pixels).permute(2, 0, 1).float().div(255.0)
+    for y in range(0, h, tile):
+        for x in range(0, w, tile):
+            y0, x0 = max(0, y - halo), max(0, x - halo)
+            y1, x1 = min(h, y + tile + halo), min(w, x + tile + halo)
+            with torch.inference_mode():
+                result = _dat_to_u8(net(source[:, y0:y1, x0:x1].unsqueeze(0)))
+            top, left = (y - y0) * scale, (x - x0) * scale
+            th, tw = (min(h, y + tile) - y) * scale, (min(w, x + tile) - x) * scale
+            out[y * scale : y * scale + th, x * scale : x * scale + tw] = result[
+                top : top + th, left : left + tw
+            ]
+    return out
+
+
+def test_dat_edge_tiles_stop_at_image_edge_and_match_plain_runs(tmp_path):
+    from spandrel import ModelLoader
+    from spandrel.architectures.DAT import DAT
+
+    torch.manual_seed(406)
+    net = DAT(
+        upscale=2,
+        in_chans=3,
+        img_size=64,
+        img_range=1.0,
+        split_size=[8, 32],
+        depth=[2, 2],
+        embed_dim=24,
+        num_heads=[2, 2],
+        expansion_factor=2.0,
+        resi_connection="1conv",
+    ).eval()
+    ckpt = tmp_path / "dat_x2.pth"
+    torch.save(net.state_dict(), ckpt)
+    ref_net = ModelLoader().load_from_file(ckpt).model.eval()
+
+    rng = np.random.default_rng(406)
+    coarse = torch.from_numpy(rng.integers(0, 256, size=(1, 3, 10, 14), dtype=np.uint8)).float()
+    smooth = (
+        F.interpolate(coarse, size=(40, 56), mode="bicubic", align_corners=False)
+        .clamp(0, 255)
+        .round()
+        .byte()[0]
+        .permute(1, 2, 0)
+        .numpy()
+    )
+
+    with torch.inference_mode():
+        whole = _dat_to_u8(
+            ref_net(torch.from_numpy(smooth).permute(2, 0, 1).float().div(255.0).unsqueeze(0))
+        )
+    with Upscaler(ckpt, device="cpu", precision="fp32", tile_size=64, halo=16) as up:
+        single_tile = up.upscale(smooth)
+    assert int(np.abs(single_tile.astype(np.int16) - whole.astype(np.int16)).max()) <= 1
+
+    for tile_size, halo in ((24, 8), (32, 16)):
+        plain = _plain_dat_tiles(ref_net, smooth, tile_size, halo, scale=2)
+        with Upscaler(ckpt, device="cpu", precision="fp32", tile_size=tile_size, halo=halo) as up:
+            tiled = up.upscale(smooth)
+        assert int(np.abs(tiled.astype(np.int16) - plain.astype(np.int16)).max()) <= 1
+
+
+def test_neural_engine_ahead_alternates_two_runners_and_recovers_failed_lane():
+    img = image(36, 52)
+
+    class LaneRunner:
+        def __init__(self, idx: int, fail_on_call: int | None = None):
+            self.idx = idx
+            self.unit = NEURAL_ENGINE
+            self.calls = 0
+            self.fail_on_call = fail_on_call
+
+        def predict(self, inputs):
+            self.calls += 1
+            if self.fail_on_call is not None and self.calls == self.fail_on_call:
+                raise RuntimeError("transient ANE lane error")
+            arr = torch.from_numpy(inputs["image"])
+            out = F.interpolate(arr, scale_factor=2, mode="nearest").numpy()
+            return {"restored": out}
+
+    class DualLaneModel(FixedShapeModel):
+        def __init__(self, r0, r1):
+            super().__init__(32)
+            self.r0, self.r1 = r0, r1
+            self.forgotten = []
+
+        def batch_lanes(self, sample, shape, *, gpu=False):
+            assert tuple(sample.shape) == (1, 3, 32, 32)
+            assert shape == (32, 32) and gpu is False
+            return [self.r0, self.r1]
+
+        def forget_batch_unit(self, unit):
+            self.forgotten.append(unit)
+
+    r0, r1 = LaneRunner(0), LaneRunner(1)
+    dual = DualLaneModel(r0, r1)
+    out = run(img, dual, whole_frame=False, photo=True)
+    np.testing.assert_array_equal(out, nearest_x2_8bit(img))
+    assert r0.calls >= 2 and r1.calls >= 2
+    assert dual.shapes == [] and dual.forgotten == []
+
+    # If lane 1 fails mid-photo, the serial path finishes seamlessly and forgets the failed unit.
+    r0_ok, r1_bad = LaneRunner(0), LaneRunner(1, fail_on_call=1)
+    recovering = DualLaneModel(r0_ok, r1_bad)
+    recovered = run(img, recovering, whole_frame=False, photo=True)
+    np.testing.assert_array_equal(recovered, nearest_x2_8bit(img))
+    assert recovering.forgotten == [NEURAL_ENGINE]
+    assert len(recovering.shapes) >= 1
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Needs Apple Metal (MPS)")
+def test_mps_quantise_matches_cpu_exact_8bit_levels():
+    assert _quantises_like_cpu(torch.device("mps")) is True
+    for dtype in (torch.float16, torch.float32):
+        full = torch.linspace(-0.25, 1.25, 3 * 36 * 44, dtype=dtype).reshape(3, 36, 44)
+        # Strided interior core slice, as _run_tile_once passes after stripping halo.
+        strided_cpu = full[:, 4:32, 6:38]
+        strided_mps = full.to("mps")[:, 4:32, 6:38]
+        assert not strided_mps.is_contiguous()
+        expected_chw = (
+            strided_cpu.to(torch.float32, copy=True)
+            .clamp_(0, 1)
+            .mul_(255.0)
+            .round_()
+            .to(torch.uint8)
+        )
+        got_chw = quantise_core(strided_mps)
+        got_hwc = quantise_core_hwc(strided_mps)
+        assert got_chw is not None and got_hwc is not None
+        assert got_hwc.is_contiguous()
+        assert torch.equal(got_chw.cpu(), expected_chw)
+        assert torch.equal(got_hwc.cpu(), expected_chw.permute(1, 2, 0))

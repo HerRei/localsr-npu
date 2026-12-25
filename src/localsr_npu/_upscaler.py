@@ -311,6 +311,7 @@ class Upscaler:
         self._halo = resolved_halo
         self._background_compile = bool(background_compile)
         self._expected_frames = expected_frames
+        self._in_stream = False
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._notes: list[str] = []
@@ -477,6 +478,7 @@ class Upscaler:
                 expected_frames=self._expected_frames,
                 background_compile=self._background_compile,
                 tile_size_state=self._tile_size_state,
+                photo=not self._in_stream,
             )
 
     def upscale_frames(
@@ -484,12 +486,15 @@ class Upscaler:
     ) -> Iterator[np.ndarray]:
         """Upscale frames one by one, in order, as :meth:`upscale` does."""
         previous_expected = self._expected_frames
+        previous_stream = self._in_stream
         if expected_frames is not None:
             self._expected_frames = expected_frames
+        self._in_stream = True
         try:
             for frame in frames:
                 yield self.upscale(frame)
         finally:
+            self._in_stream = previous_stream
             self._expected_frames = previous_expected
 
     def cancel(self) -> None:

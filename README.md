@@ -16,9 +16,12 @@ DirectML routes, with tuned PyTorch fallback everywhere else.
 
 ## Install
 
-Python 3.11 or later. Install from a checkout with the extras that match your machine:
+Python 3.11 or later. Clone the repository and install with the extras that match your
+machine:
 
 ```sh
+git clone https://github.com/HerRei/localsr-npu.git
+
 # Apple silicon Mac (Core ML Neural Engine + image/video I/O)
 pip install "./localsr-npu[coreml,image,video]"
 
@@ -141,16 +144,16 @@ Every accelerator route gates on a real detailed tile before delivering output:
 
 SPAN 4x NomosUni (`4xNomosUni_span_multijpg.pth`), first 48 frames of a 1536x1096 H.264
 film-grain pan resized to 640x360 lossless FFV1 RGB, upscaled to 2560x1440 and written as
-FFV1 4:2:0. Three runs per path in rotating order after one cold warm-up run (7.1 s,
+FFV1 4:2:0. Three runs per path in rotating order after one cold warm-up run (6.8 s,
 conversion and gate included). Raw data:
 [m1pro-macos27.2-span-nomosuni-640x360.json](bench/results/m1pro-macos27.2-span-nomosuni-640x360.json).
 
 | Path | Runs (fps) | Median |
 | --- | --- | ---: |
-| localsr-npu 0.2.0, Core ML (`CPU_AND_NE`) | 12.58, 12.41, 13.21 | 12.58 fps |
-| LocalSR 0.8.0 RC2 video job, Core ML (`CPU_AND_NE`) | 12.30, 12.48, 13.02 | 12.48 fps |
-| LocalSR 0.8.0 RC2 video job, Neural Engine off (MPS FP16) | 9.11, 9.25, 9.20 | 9.20 fps |
-| localsr-npu 0.2.0, `neural_engine=False` (PyTorch MPS FP16) | 7.15, 7.10, 7.09 | 7.10 fps |
+| localsr-npu 0.2.0, Core ML (`CPU_AND_NE`) | 14.88, 14.97, 15.91 | 14.97 fps |
+| LocalSR 0.8.0 RC2 video job, Core ML (`CPU_AND_NE`) | 12.79, 12.97, 12.76 | 12.79 fps |
+| LocalSR 0.8.0 RC2 video job, Neural Engine off (MPS FP16) | 8.46, 8.89, 8.90 | 8.89 fps |
+| localsr-npu 0.2.0, `neural_engine=False` (PyTorch MPS FP16) | 8.19, 7.90, 8.04 | 8.04 fps |
 
 All 48 frames of `localsr-npu` and LocalSR 0.8.0 RC2 were SHA-256 byte-identical on both
 Core ML and PyTorch.
@@ -162,7 +165,7 @@ Additional checkpoints on the same M1 Pro Neural Engine (`CPU_AND_NE`), raw data
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | `live_x2_32x4_best.safetensors` | PULSE 2x (whole frame) | 1280x720 -> 2560x1440 | 18.18 fps (55.0 ms) | 10.83 fps (92.3 ms) | 1.68x | 49.51 dB |
 | `4xLocalSRPhoto_PULSE-64x8.safetensors` | PULSE 4x | 640x360 -> 2560x1440 | 9.05 fps (110.5 ms) | 8.11 fps (123.4 ms) | 1.12x | 59.92 dB |
-| `4xNomosWebPhoto_RealPLKSR.pth` | RealPLKSR 4x (9x9 split) | 512x384 -> 2048x1536 | 1.11 fps (900.5 ms) | 0.95 fps (1051.0 ms) | 1.17x | 53.53 dB |
+| `4xNomosWebPhoto_RealPLKSR.pth` | RealPLKSR 4x (9x9 split, dual-lane tiles) | 512x384 -> 2048x1536 | 1.13 fps (885.3 ms) | 0.95 fps (1051.0 ms) | 1.19x | 53.53 dB |
 
 ### Intel Core Ultra 7 270K Plus (Arrow Lake NPU 3720, Linux 7.3.8)
 

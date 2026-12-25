@@ -84,6 +84,8 @@ dev = ["localsr-npu[coreml,image,video,test]", "ruff>=0.15"]
 
 [project.urls]
 Homepage = "https://localsr.com"
+Repository = "https://github.com/HerRei/localsr-npu"
+Issues = "https://github.com/HerRei/localsr-npu/issues"
 "LocalSR source" = "https://github.com/HerRei/local-upscale"
 
 [tool.hatch.version]

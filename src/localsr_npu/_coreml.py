@@ -1054,6 +1054,8 @@ class _CoreMLImage(torch.nn.Module):
         self.prepare_began: float = 0.0
         self.clock: Callable[[], float] = time.monotonic
         self.states: OrderedDict[tuple[int, int], dict] = OrderedDict()
+        self.batch_shape: tuple[int, int] | None = None
+        self.batch_runners: dict[str, list] = {}
         self.active_unit: str | None = None
         self.unit_message: str | None = None
 
@@ -1474,8 +1476,16 @@ class _CoreMLImage(torch.nn.Module):
             self.fallback_fast_dtype = dtype
             self._drop_fast_fallback()
             self.states.clear()
+            self.batch_runners.clear()
+            self.batch_shape = None
             self.active_unit = None
             self.unit_message = None
+
+    def close(self) -> None:
+        self._drop_fast_fallback()
+        self.batch_runners.clear()
+        self.batch_shape = None
+        self.states.clear()
 
     def _torch_tag(self) -> str:
         tags: list[str] = []
@@ -1679,6 +1689,73 @@ class _CoreMLImage(torch.nn.Module):
                 "model earlier.",
                 status=False,
             )
+
+    def batch_lanes(
+        self, sample: torch.Tensor, shape: tuple[int, int], *, gpu: bool = False
+    ) -> list:
+        """Two native runners per accepted unit at one fixed shape, for multi-tile photos.
+
+        Each runner owns its input buffer, so two calls per unit can be in flight while
+        releasing the GIL. Stored verdicts are reused; without an accepted Neural Engine
+        or a compiled native program, the result is empty and the caller uses one runner.
+        """
+        if not self._scoped_active:
+            return []
+        if NEURAL_ENGINE not in self.units or shape != self._shape_for(*shape):
+            return []
+        if shape[0] * shape[1] > self.maximum_pixels or self.normal_path_gave_up(shape):
+            return []
+        if self.batch_shape != shape:
+            self.batch_shape = shape
+            self.batch_runners.clear()
+        program = self._state(shape)["program"]
+        if program is None or not (program.compiled / "coremldata.bin").exists():
+            return []
+        lanes = []
+        for unit in (NEURAL_ENGINE, CORE_ML_GPU) if gpu else (NEURAL_ENGINE,):
+            self._check_cancelled()
+            if unit not in self.units:
+                continue
+            if unit not in self.batch_runners:
+                state = {
+                    "program": program,
+                    "runner": None,
+                    "unit": None,
+                    "pending": False,
+                    "remaining": [unit],
+                }
+                try:
+                    self._next_runner(state, count_use=unit != NEURAL_ENGINE)
+                    if state["runner"] is not None and state["pending"]:
+                        self._gate(state, sample)
+                    runner = state["runner"]
+                    second = None
+                    if isinstance(runner, _NativeRunner) and not state["pending"]:
+                        second = self._load_unit(program, unit)
+                    if not isinstance(second, _NativeRunner):
+                        if unit == NEURAL_ENGINE:
+                            return []
+                        continue
+                    self.batch_runners[unit] = [runner, second]
+                except InterruptedError:
+                    raise
+                except Exception as error:  # noqa: BLE001 - serial fallback runs the photo
+                    logger.warning("Core ML batch lane %s unavailable: %s", unit, error)
+                    if unit == NEURAL_ENGINE:
+                        return []
+                    continue
+            lanes.extend(self.batch_runners[unit])
+        if lanes:
+            units = [unit for unit in (NEURAL_ENGINE, CORE_ML_GPU) if unit in self.batch_runners]
+            units = units if gpu else [NEURAL_ENGINE]
+            self._say_units(NEURAL_ENGINE, " and ".join(UNIT_LABELS[unit] for unit in units))
+            self._drop_fast_fallback()
+            self._park_fallback()
+        return lanes
+
+    def forget_batch_unit(self, unit: str) -> None:
+        """Drop a unit's batch runners after one failed; the next photo loads new ones."""
+        self.batch_runners.pop(unit, None)
 
     def normal_path_gave_up(self, shape: tuple[int, int]) -> bool:
         state = self.states.get(shape)
@@ -1931,8 +2008,19 @@ class CoreMLImageDescriptor:
     def __call__(self, image):
         return self.descriptor(image)
 
+    def batch_lanes(
+        self, sample: torch.Tensor, shape: tuple[int, int], *, gpu: bool = False
+    ) -> list:
+        return self.model.batch_lanes(sample, shape, gpu=gpu)
+
+    def forget_batch_unit(self, unit: str) -> None:
+        self.model.forget_batch_unit(unit)
+
     def normal_path_gave_up(self, shape: tuple[int, int]) -> bool:
         return self.model.normal_path_gave_up(shape)
+
+    def close(self) -> None:
+        self.model.close()
 
     def set_cancel_event(self, cancel_event):
         self.model.cancel_event = cancel_event

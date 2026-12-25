@@ -27,7 +27,19 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from ._mps_quantise import quantise_core, quantise_core_hwc
+
 logger = logging.getLogger(__name__)
+
+# Networks where every output pixel sees the whole input: DAT pools its channel attention over
+# the tile and anchors its 8x32 attention windows at the tile's corner. Pixels mirrored around a
+# tile at the picture's edge change that whole tile, not only the border band, so their edge
+# tiles stop at the picture's edge, as upstream runs them.
+EDGE_CUT_ARCHITECTURES = frozenset({"DAT"})
+
+
+def _cuts_edges(info) -> bool:
+    return getattr(info, "architecture", "") in EDGE_CUT_ARCHITECTURES
 
 
 class UnstableRestorationError(ValueError):
@@ -213,7 +225,229 @@ def _all_finite(values: torch.Tensor) -> torch.Tensor:
 
 
 def _quantise_8bit(values: torch.Tensor) -> torch.Tensor:
+    if values.device.type == "mps" and values.ndim == 3:
+        pixels = quantise_core(values)
+        if pixels is not None:
+            return pixels
     return values.to(torch.float32, copy=True).clamp_(0, 1).mul_(255.0).round_().to(torch.uint8)
+
+
+_DEVICE_QUANTISES: dict[str, bool] = {}
+
+
+def _quantise_probe() -> tuple[torch.Tensor, torch.Tensor]:
+    """Every finite half-precision value, and float32 values around each (k + 0.5) / 255 boundary."""
+    half = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16).view(torch.float16)
+    half = half[torch.isfinite(half)]
+    boundaries = torch.tensor(
+        [(k + 0.5) / 255 for k in range(-1, 256)] + [0.0, 1.0, -0.0], dtype=torch.float32
+    )
+    single = [boundaries]
+    for _ in range(8):
+        single.append(torch.nextafter(single[-1], torch.full_like(boundaries, 2.0)))
+    lower = [boundaries]
+    for _ in range(8):
+        lower.append(torch.nextafter(lower[-1], torch.full_like(boundaries, -2.0)))
+    return half, torch.cat(single + lower[1:])
+
+
+def _device_key(device) -> str:
+    if not isinstance(device, torch.device):
+        return str(device)
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device() if device.type == "cuda" else 0
+    return f"{device.type}:{index}"
+
+
+def _quantises_like_cpu(device: torch.device) -> bool:
+    """Whether ``device`` rounds model output to the CPU's exact 8-bit levels, checked once."""
+    key = _device_key(device)
+    known = _DEVICE_QUANTISES.get(key)
+    if known is not None:
+        return known
+    try:
+        agrees = all(
+            torch.equal(
+                _quantise_8bit(probe.unsqueeze(0).unsqueeze(0).expand(3, 1, -1).to(device)).cpu(),
+                _quantise_8bit(probe.unsqueeze(0).unsqueeze(0).expand(3, 1, -1)),
+            )
+            for probe in _quantise_probe()
+        )
+    except Exception:  # noqa: BLE001 - a device that fails the check keeps CPU rounding
+        agrees = False
+    _DEVICE_QUANTISES[key] = agrees
+    return agrees
+
+
+def _fixed_tile_pixels(
+    output: torch.Tensor,
+    source_window: torch.Tensor,
+    tile: TileCoordinates,
+    top: int,
+    left: int,
+    info,
+) -> np.ndarray | None:
+    if not bool(_all_finite(output)):
+        return None
+    scale = info.scale
+    core = output[
+        0,
+        :,
+        top * scale : (top + tile.core_h) * scale,
+        left * scale : (left + tile.core_w) * scale,
+    ]
+    architecture = getattr(info, "architecture", "").lower()
+    if architecture == "span" and bool(_span_unstable(core)):
+        return None
+    if architecture == "nafnet":
+        source_core = source_window[:, top : top + tile.core_h, left : left + tile.core_w]
+        if bool(_nafnet_unstable(core.unsqueeze(0), source_core.unsqueeze(0))):
+            return None
+    return _quantise_8bit(core).numpy()
+
+
+def _write_tile_core(out_hwc: np.ndarray, out_array: np.ndarray, tile, core: np.ndarray) -> None:
+    """Write one tile's (C, H, W) output core into a frame backed by (H, W, C) memory."""
+    rows = slice(tile.out_y, tile.out_y + tile.out_h)
+    columns = slice(tile.out_x, tile.out_x + tile.out_w)
+    if core.ndim == 3 and core.shape[0] == out_hwc.shape[2]:
+        core_hwc = core.transpose(1, 2, 0)
+        if core_hwc.flags.c_contiguous:
+            out_hwc[rows, columns, :] = core_hwc
+            return
+        if (
+            core.dtype == out_hwc.dtype
+            and core.dtype in (np.uint8, np.float32)
+            and core.flags.writeable
+            and min(core.strides) >= 0
+        ):
+            torch.from_numpy(out_hwc[rows, columns, :]).copy_(torch.from_numpy(core_hwc))
+            return
+    out_array[:, rows, columns] = core
+
+
+class _NeuralEngineAhead:
+    """One photo's tiles overlapped across two Neural Engine runners of the same program."""
+
+    def __init__(
+        self,
+        runners: list,
+        tiles: list[TileCoordinates],
+        img_tensor: torch.Tensor,
+        info,
+        shape: tuple[int, int],
+        *,
+        forget=None,
+        gave_up=None,
+        phase: int = 1,
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.forget = forget
+        self.gave_up = gave_up
+        self.runners = runners[:2]
+        self.tiles, self.image, self.info = tiles, img_tensor, info
+        self.shape, self.phase = shape, phase
+        self.expected = (1, info.out_channels, shape[0] * info.scale, shape[1] * info.scale)
+        self.pool = ThreadPoolExecutor(2, thread_name_prefix="localsr-npu-ne")
+        self.futures: dict[int, tuple] = {}
+        self.failed_unit: str | None = None
+        self.stopped = False
+
+    def _render(self, runner, tile: TileCoordinates) -> np.ndarray | None:
+        window = fixed_window(self.image, tile, self.shape, self.phase)
+        if window is None:
+            return None
+        pixels, top, left = window
+        with torch.inference_mode():
+            output = torch.as_tensor(
+                runner.predict({"image": pixels.unsqueeze(0).contiguous().numpy()})["restored"]
+            )
+            if tuple(output.shape) != self.expected:
+                return None
+            return _fixed_tile_pixels(output, pixels, tile, top, left, self.info)
+
+    def _start(self, index: int) -> None:
+        if (
+            index < len(self.tiles)
+            and index not in self.futures
+            and self.failed_unit is None
+            and not self.stopped
+        ):
+            runner = self.runners[index % 2]
+            self.futures[index] = (
+                runner,
+                self.pool.submit(self._render, runner, self.tiles[index]),
+            )
+
+    def take(self, index: int) -> np.ndarray | None:
+        """Tile ``index``'s pixels, or None so the serial path renders/recovers it."""
+        if not self.stopped and callable(self.gave_up) and self.gave_up(self.shape):
+            self.stopped = True
+        self._start(index)
+        self._start(index + 1)
+        entry = self.futures.pop(index, None)
+        if entry is None:
+            return None
+        runner, future = entry
+        if self.stopped:
+            future.cancel()
+            return None
+        try:
+            return future.result()
+        except InterruptedError:
+            raise
+        except Exception as error:  # noqa: BLE001 - the serial path renders the tile
+            logger.warning(
+                "A Neural Engine lane failed; the photo continues on one runner: %s", error
+            )
+            self.failed_unit = str(getattr(runner, "unit", ""))
+            return None
+
+    def close(self) -> None:
+        failed, self.failed_unit = self.failed_unit, None
+        for _, future in self.futures.values():
+            future.cancel()
+        self.pool.shutdown(wait=True)
+        self.futures.clear()
+        if failed and callable(self.forget):
+            self.forget(failed)
+
+
+def _neural_engine_ahead(
+    model, tiles: list[TileCoordinates], img_tensor: torch.Tensor, info
+) -> _NeuralEngineAhead | None:
+    if len(tiles) < 2:
+        return None
+    lanes = getattr(model, "batch_lanes", None)
+    shape = getattr(model, "fixed_input_shape", None)
+    if not callable(lanes) or shape is None:
+        return None
+    phase = getattr(model, "window_phase", 1)
+    window = fixed_window(img_tensor, tiles[0], shape, phase)
+    if window is None:
+        return None
+    try:
+        with torch.inference_mode():
+            runners = lanes(window[0].unsqueeze(0).contiguous(), shape, gpu=False)
+    except InterruptedError:
+        raise
+    except Exception as error:  # noqa: BLE001 - the serial path runs the photo
+        logger.warning("Neural Engine lanes are unavailable; using one runner: %s", error)
+        return None
+    if len(runners) < 2:
+        return None
+    return _NeuralEngineAhead(
+        runners,
+        tiles,
+        img_tensor,
+        info,
+        shape,
+        forget=getattr(model, "forget_batch_unit", None),
+        gave_up=getattr(model, "normal_path_gave_up", None),
+        phase=phase,
+    )
 
 
 def _out_of_memory(error: BaseException) -> bool:
@@ -302,6 +536,8 @@ def _tile_input(tile, img_tensor: torch.Tensor, model, halo: int, *, info, tile_
     tile_input = img_tensor[
         :, tile.halo_y : tile.halo_y + tile.halo_h, tile.halo_x : tile.halo_x + tile.halo_w
     ]
+    if _cuts_edges(info):
+        return tile_input, halo - tile.pad_top, halo - tile.pad_left
     if tile.pad_left > 0 or tile.pad_right > 0 or tile.pad_top > 0 or tile.pad_bottom > 0:
         if (
             tile.pad_left >= tile_input.shape[2]
@@ -388,13 +624,30 @@ def _run_tile_once(
         core_left * scale : (core_left + tile.core_w) * scale,
     ]
     finite = _all_finite(out_device)
-    pixels = _quantise_8bit(core.cpu())
-    if any(bool(flag) for flag in unstable):
-        if architecture == "span":
-            raise UnstableRestorationError("SPAN produced extreme pixel values.")
-        raise UnstableRestorationError("NAFNet produced unstable SDR values or colour changes.")
-    if not bool(finite):
-        raise ValueError("Model produced NaN or Infinity. Precision might be unsupported.")
+
+    def require_usable() -> None:
+        if any(bool(flag) for flag in unstable):
+            if architecture == "span":
+                raise UnstableRestorationError("SPAN produced extreme pixel values.")
+            raise UnstableRestorationError("NAFNet produced unstable SDR values or colour changes.")
+        if not bool(finite):
+            raise ValueError("Model produced NaN or Infinity. Precision might be unsupported.")
+
+    if core.device.type != "cpu" and _quantises_like_cpu(core.device):
+        if core.device.type == "mps" and core.ndim == 3 and core.shape[0] == 3:
+            hwc = quantise_core_hwc(core)
+            if hwc is not None:
+                pixels_hwc = hwc.cpu()
+                require_usable()
+                return pixels_hwc.numpy().transpose(2, 0, 1)
+        if core.ndim == 3 and core.shape[0] == 3:
+            pixels_hwc = _quantise_8bit(core).permute(1, 2, 0).contiguous().cpu()
+            require_usable()
+            return pixels_hwc.numpy().transpose(2, 0, 1)
+        pixels = _quantise_8bit(core).cpu()
+    else:
+        pixels = _quantise_8bit(core.cpu())
+    require_usable()
     return pixels.numpy()
 
 
@@ -540,6 +793,7 @@ def process_frame(
     expected_frames: int | None = None,
     background_compile: bool = False,
     tile_size_state: list[int] | None = None,
+    photo: bool = False,
 ) -> np.ndarray:
     """One (3, H, W) float32 frame in [0, 1] through ``model``: (H*s, W*s, 3) uint8 out.
 
@@ -584,6 +838,7 @@ def process_frame(
     while whole or current_tile_size >= min_tile_size:
         deferred = False
         deferred_compile = False
+        ahead: _NeuralEngineAhead | None = None
         try:
             tiles = list(generate_tiles(w, h, current_tile_size, halo, scale))
             prepare = getattr(model, "prepare_tiles", None)
@@ -601,26 +856,31 @@ def process_frame(
                 prepare_whole = getattr(model, "prepare_whole_frame", None)
                 if callable(prepare_whole) and not prepare_whole():
                     raise _TilesInstead
-            for tile in tiles:
+            if photo and not whole and not deferred_compile:
+                set_cancel = getattr(model, "set_cancel_event", None)
+                if callable(set_cancel):
+                    set_cancel(cancel_event)
+                ahead = _neural_engine_ahead(model, tiles, img_tensor, info)
+            for idx, tile in enumerate(tiles):
                 if cancel_event.is_set():
                     raise InterruptedError("Cancelled")
-                core = run_tile(
-                    tile,
-                    img_tensor,
-                    info,
-                    device,
-                    precision,
-                    halo,
-                    model,
-                    cancel_event=cancel_event,
-                    tile_size=current_tile_size,
-                    torch_route=torch_route,
-                )
+                core = ahead.take(idx) if ahead is not None else None
+                if core is None:
+                    core = run_tile(
+                        tile,
+                        img_tensor,
+                        info,
+                        device,
+                        precision,
+                        halo,
+                        model,
+                        cancel_event=cancel_event,
+                        tile_size=current_tile_size,
+                        torch_route=torch_route,
+                    )
                 if whole and not deferred_compile and _whole_frame_gave_up(model):
                     raise _TilesInstead
-                out_array[
-                    :, tile.out_y : tile.out_y + tile.out_h, tile.out_x : tile.out_x + tile.out_w
-                ] = core
+                _write_tile_core(out_hwc, out_array, tile, core)
             if not whole and tile_size_state is not None:
                 tile_size_state[0] = current_tile_size
             return out_hwc
@@ -632,6 +892,9 @@ def process_frame(
         except (RuntimeError, MemoryError) as error:
             if not _out_of_memory(error):
                 raise
+            if ahead is not None:
+                ahead.close()
+                ahead = None
             clear_device_cache(device)
             gc.collect()
             if whole:
@@ -653,6 +916,8 @@ def process_frame(
             out_hwc, out_array = new_output()
             continue
         finally:
+            if ahead is not None:
+                ahead.close()
             if deferred:
                 compile_deferred = getattr(model, "compile_deferred", None)
                 if callable(compile_deferred):

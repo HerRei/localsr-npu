@@ -243,77 +243,6 @@ class CrashNotes:
                 pass
 
 
-def _bind_to_this_process(process: subprocess.Popen):
-    """Windows: place the child in a Job Object that terminates it if this process exits."""
-    if os.name != "nt":
-        return None
-    import ctypes
-    from ctypes import wintypes
-
-    win_dll = getattr(ctypes, "WinDLL", None)
-    if win_dll is None:
-        return None
-
-    class Basic(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class Extended(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", Basic),
-            ("IoInfo", ctypes.c_uint64 * 6),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    kernel32 = win_dll("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
-    kernel32.SetInformationJobObject.argtypes = (
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    )
-    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job:
-        return None
-    info = Extended()
-    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    handle = int(getattr(process, "_handle", 0))
-    if not (
-        handle
-        and kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
-        and kernel32.AssignProcessToJobObject(job, handle)
-    ):
-        logger.warning("Could not tie the preflight to the engine: %s", ctypes.get_last_error())
-        kernel32.CloseHandle(job)
-        return None
-    return job
-
-
-def _release_binding(job) -> None:
-    if job is not None and os.name == "nt":
-        import ctypes
-
-        win_dll = getattr(ctypes, "WinDLL", None)
-        if win_dll is not None:
-            win_dll("kernel32").CloseHandle(ctypes.c_void_p(job))
-
-
 def compile_npu(
     device: str,
     graph: bytes,
@@ -357,7 +286,6 @@ def compile_npu(
                 stderr=subprocess.STDOUT,
                 env=env,
             )
-            job = _bind_to_this_process(process)
             try:
                 while process.poll() is None:
                     if stop.wait(0.1):
@@ -365,7 +293,6 @@ def compile_npu(
                         return "stopped"
             finally:
                 _child.stop_child(process)
-                _release_binding(job)
         code = process.returncode
         if code == 0:
             return "done"
@@ -412,7 +339,6 @@ def run(
             except OSError:
                 logger.warning("Could not start the GPU preflight", exc_info=True)
                 return "unknown"
-            job = _bind_to_this_process(process)
             try:
                 started = time.monotonic()
                 deadline = started + TIMEOUT_SECONDS
@@ -434,7 +360,6 @@ def run(
                     time.sleep(0.1)
             finally:
                 _child.stop_child(process)
-                _release_binding(job)
         check_cancelled()
         code = process.returncode
         if code == 0:
