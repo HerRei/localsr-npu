@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Hermes Reisner
+# SPDX-License-Identifier: MIT
+# Independent MIT reimplementation of the PULSE specification; see NOTICE.md.
+
 """PULSE, the network of the LocalSR x4 models.
 
 The layout follows Philip Hofmann's PULSE specification (MIT, https://huggingface.co/Phips/PULSE). This file is an

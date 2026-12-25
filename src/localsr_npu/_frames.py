@@ -1,19 +1,21 @@
-"""One frame through one model: tiles or a whole frame, fixed Core ML windows, exact stitching.
+# Copyright (c) 2026 Hermes Reisner
+# SPDX-License-Identifier: AGPL-3.0-only
+# Licensed under GNU AGPL v3 only; see LICENSE and LICENSE-EXCEPTIONS.
+
+"""One frame through one model: tiles or a whole frame, fixed NPU windows, exact stitching.
 
 The functions here are LocalSR's video frame path (``src/localsr/core/inference.py`` and
-``tiling.py``, 0.8.0), reduced to what an 8-bit RGB frame on Core ML, the Apple GPU or the
-CPU needs. On the Core ML route every step that decides a pixel is unchanged: the fixed
-window around each tile, the padding, SPAN's instability check, the recovery with more
-context, and the rounding to 8 bits. The app's other GPU back ends, its photo paths, its
-progress and preview hooks and its safe-memory mode are not here. PyTorch tiles are
-always rounded on the CPU; LocalSR rounds on the GPU only where it has checked that the
-GPU gives the CPU's bytes, so the bytes are the same.
+``tiling.py``, 0.8.0 RC2), reduced to what an 8-bit RGB frame on Core ML, Intel NPU / ONNX,
+the GPU or the CPU needs. On fixed-shape NPU routes every step that decides a pixel is
+unchanged: the fixed window around each tile, the padding, SPAN and NAFNet instability
+checks, the recovery with more context, and the rounding to 8 bits.
 """
 
 from __future__ import annotations
 
 import contextlib
 import gc
+import inspect
 import logging
 import math
 import platform
@@ -116,10 +118,10 @@ def fixed_window(
 ) -> tuple[torch.Tensor, int, int] | None:
     """Cut a fixed (height, width) input around a tile's core from real image pixels.
 
-    Fixed-shape backends (Core ML) would otherwise pad a smaller edge tile with
-    replicated pixels, which large receptive fields notice. The window keeps
-    LocalSR's reflected halo at image borders and fills the rest of the shape
-    with neighbouring pixels; only an image smaller than the window is padded.
+    Fixed-shape backends (Core ML, Intel NPU) would otherwise pad a smaller edge tile with
+    replicated pixels, which large receptive fields notice. The window keeps LocalSR's
+    reflected halo at image borders and fills the rest of the shape with neighbouring
+    pixels; only an image smaller than the window is padded.
     Returns the window and the core's offset inside it.
     """
     halo = tile.core_x - (tile.halo_x - tile.pad_left)
@@ -131,8 +133,6 @@ def fixed_window(
         virtual = length + 2 * halo
         start = core_start + halo - (side - core_size) // 2
         start = max(0, min(start, virtual - side))
-        # Pixel-unshuffle networks depend on the input origin modulo their
-        # shuffle factor. Keep an edge window on the regular tile's grid.
         if core_start + core_size == length:
             aligned = start + (core_start - start) % phase
             if aligned <= core_start:
@@ -169,26 +169,11 @@ def fixed_window(
 
 
 def _span_unstable(output: torch.Tensor) -> torch.Tensor:
-    """Whether SPAN's raw output is unusable, as a tensor on the output's device.
-
-    The normalized RGB contract is [0, 1]. Allow ordinary ringing/overshoot,
-    but reject the extreme values reproduced on high-contrast periodic crops.
-    Clamping these hides the failure as saturated coloured blocks. One pass:
-    a NaN makes both ends NaN, and NaN fails both comparisons, so non-finite
-    values count as out of range.
-    """
     low, high = torch.aminmax(output)
     return ~((low >= -4) & (high <= 5))
 
 
 def _introduced_periodic_signal(output: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
-    """Measure new coherent two-pixel patterns, apart from existing texture.
-
-    Some NAFNet failures create faint coloured checks while staying in range.
-    Average the three alternating phases over 16x16 regions so isolated noise
-    and ordinary edges do not dominate the check. Compare with the source;
-    an existing periodic texture is not itself a restoration failure.
-    """
     height, width = (output.shape[-2] // 16 * 16, output.shape[-1] // 16 * 16)
     if not height or not width:
         return output.new_zeros(())
@@ -208,15 +193,6 @@ def _introduced_periodic_signal(output: torch.Tensor, source: torch.Tensor) -> t
 
 
 def _nafnet_unstable(output: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
-    """Whether NAFNet's raw output is unusable, as a tensor on the output's device.
-
-    Some unstable crops remain inside the nominal range but introduce large
-    coloured checker patterns on neutral scans. Range checks alone miss them.
-    A denoiser should not invent this much colour over a coherent patch or
-    replace half the SDR signal in a pixel. Averaging added chroma over a 4x4
-    neighbourhood keeps catching invented colour blocks while tolerating
-    isolated noisy pixels whose true colour returns after denoising.
-    """
     low, high = torch.aminmax(output)
     added_chroma = (output.amax(dim=1) - output.amin(dim=1)) - (
         source.amax(dim=1) - source.amin(dim=1)
@@ -232,15 +208,11 @@ def _nafnet_unstable(output: torch.Tensor, source: torch.Tensor) -> torch.Tensor
 
 
 def _all_finite(values: torch.Tensor) -> torch.Tensor:
-    """``torch.isfinite(values).all()`` in one pass and without a mask the size of the
-    output: a NaN makes both ends NaN, and an infinity is an end itself."""
     low, high = torch.aminmax(values)
     return torch.isfinite(low) & torch.isfinite(high)
 
 
 def _quantise_8bit(values: torch.Tensor) -> torch.Tensor:
-    """8-bit levels of model output: clamped to [0, 1], times 255, rounded half to even, all
-    in float32."""
     return values.to(torch.float32, copy=True).clamp_(0, 1).mul_(255.0).round_().to(torch.uint8)
 
 
@@ -252,7 +224,6 @@ def _out_of_memory(error: BaseException) -> bool:
 
 
 def clear_device_cache(device: torch.device) -> None:
-    """Hand cached device memory back to the driver (only for a backend that is there)."""
     if device.type == "mps" and torch.backends.mps.is_available():
         torch.mps.empty_cache()
     elif device.type == "cuda" and torch.cuda.is_available():
@@ -263,7 +234,6 @@ _X86_MACHINES = frozenset({"x86_64", "amd64", "i386", "i686"})
 
 
 def _mkldnn_context(architecture: str, device: torch.device, torch_route: bool):
-    """Disable oneDNN for RealPLKSR on an x86 CPU, where its im2col crashed (torch 2.13)."""
     if (
         torch_route
         and architecture in {"plksr", "realplksr"}
@@ -280,28 +250,18 @@ def _mkldnn_context(architecture: str, device: torch.device, torch_route: bool):
 
 
 def _receptive_radius(network, architecture: str) -> int | None:
-    """How far, in input pixels, an output pixel of these networks can see; None if unknown."""
     if not isinstance(network, torch.nn.Module):
         return None
     if architecture == "PULSE":
         body = getattr(network, "body", None)
-        # stem and head 3x3 (1 each), two 3x3 per block, Magic Kernel 5x5 alongside (2)
         return 2 + 2 * len(body) if isinstance(body, torch.nn.Sequential) else None
     if architecture == "SPAN":
         blocks = [m for m in network.modules() if type(m).__name__ == "SPAB"]
-        # conv_1, three 3x3 Conv3XC per block, conv_2 and the upsampler's 3x3
         return 3 + 3 * len(blocks) if blocks else None
     return None
 
 
 def effective_halo(network, architecture: str, halo: int, min_dim: int | None = None) -> int:
-    """Clamp a tiled halo to the 8-pixel-aligned receptive radius when lossless.
-
-    A pixel inside a tile depends only on input pixels within the network's receptive radius.
-    Keeping the halo on a multiple of 8 preserves 8x8 GPU convolution block alignment so
-    tiles match the full-halo and whole-frame output byte-for-byte. When an image dimension
-    is at most ``halo``, keep ``halo`` unchanged so border padding mode stays identical.
-    """
     if halo <= 0:
         return halo
     if min_dim is not None and min_dim <= halo:
@@ -317,14 +277,10 @@ def effective_halo(network, architecture: str, halo: int, min_dim: int | None = 
 
 
 def _tile_input(tile, img_tensor: torch.Tensor, model, halo: int, *, info, tile_size: int):
-    """A tile's network input and the core's offset inside it: a fixed window for a
-    fixed-shape backend, else the tile with its halo and edge padding."""
     from ._coreml import MAXIMUM_PIXELS, MAXIMUM_PIXELS_BY_ARCHITECTURE, SIDE_ALIGNMENT
 
     fixed_shape = getattr(model, "fixed_input_shape", None)
     phase = getattr(model, "window_phase", 1)
-    # Match the better-context fixed window on PyTorch's partial ESRGAN
-    # edges too, without changing any full tiles.
     if (
         not fixed_shape
         and info.architecture in {"ESRGAN", "RealESRGAN"}
@@ -374,7 +330,6 @@ def _run_tile_once(
     tile_size: int,
     torch_route: bool,
 ) -> np.ndarray:
-    """One tile through the network: its core as uint8 (C, H, W)."""
     tile_input, core_top, core_left = _tile_input(
         tile, img_tensor, model, halo, info=info, tile_size=tile_size
     )
@@ -392,7 +347,6 @@ def _run_tile_once(
     staging = getattr(model, "input_device", None)
     source = tile_input.unsqueeze(0)
     if staging is not None:
-        # Core ML reads CPU memory; skip the round trip through the GPU.
         network_input = source.to(staging, torch.float32)
     else:
         network_input = source.to(device).to(precision)
@@ -402,25 +356,24 @@ def _run_tile_once(
     architecture = info.architecture.lower()
     scale = info.scale
     if architecture in {"nafnet", "span"}:
-        # Check the network output before Spandrel clamps it. NAFNet and SPAN use separate
-        # limits so normal sharpening overshoot is allowed.
         raw_model = getattr(model, "model", model)
+        if isinstance(raw_model, torch.nn.Module):
 
-        def validate_raw(_module, args, output):
-            core = output[
-                ...,
-                core_top * scale : (core_top + tile.core_h) * scale,
-                core_left * scale : (core_left + tile.core_w) * scale,
-            ]
-            if architecture == "span":
-                unstable.append(_span_unstable(core))
-                return
-            source_core = args[0][
-                ..., core_top : core_top + tile.core_h, core_left : core_left + tile.core_w
-            ]
-            unstable.append(_nafnet_unstable(core, source_core))
+            def validate_raw(_module, args, output):
+                core = output[
+                    ...,
+                    core_top * scale : (core_top + tile.core_h) * scale,
+                    core_left * scale : (core_left + tile.core_w) * scale,
+                ]
+                if architecture == "span":
+                    unstable.append(_span_unstable(core))
+                    return
+                source_core = args[0][
+                    ..., core_top : core_top + tile.core_h, core_left : core_left + tile.core_w
+                ]
+                unstable.append(_nafnet_unstable(core, source_core))
 
-        hook = raw_model.register_forward_hook(validate_raw)
+            hook = raw_model.register_forward_hook(validate_raw)
     try:
         with torch.no_grad(), _mkldnn_context(architecture, device, torch_route):
             out_device = model(network_input)
@@ -429,7 +382,6 @@ def _run_tile_once(
             hook.remove()
 
     output = out_device.squeeze(0)
-    # Only the core leaves the device; the halo and the size padding stay behind.
     core = output[
         :,
         core_top * scale : (core_top + tile.core_h) * scale,
@@ -459,16 +411,6 @@ def run_tile(
     tile_size: int,
     torch_route: bool,
 ) -> np.ndarray:
-    """Render a tile, recovering unstable regions with more real context.
-
-    NAFNet and SPAN can produce extreme finite values on some small crops. The
-    descriptor clips those into colourful blocks. Retry only that region
-    on a larger aligned crop, with the same weights, precision and device.
-    If more context does not help, retry it mirrored left-right, then rotated
-    180 degrees: the failure can sit on a few pixels and depend on orientation.
-    Never publish the damaged tile or substitute an unprocessed source.
-    """
-
     def run(region, image=img_tensor):
         if cancel_event.is_set():
             raise InterruptedError("Cancelled")
@@ -496,13 +438,9 @@ def run_tile(
     for size, fill_edges in ((512, False), (512, True), (1024, False), (1024, True)):
         if size <= max(tile.core_w, tile.core_h):
             continue
-        # Preserve alignment, including a partial region at the image's
-        # right/bottom edges. Non-power-of-two user tile sizes also fit.
         x = max(tile.core_x // size * size, tile.core_x + tile.core_w - size)
         y = max(tile.core_y // size * size, tile.core_y + tile.core_h - size)
         if fill_edges:
-            # A partial border crop may still be almost entirely flat
-            # paper/black. Fill the context window inward with real pixels.
             x, y = min(x, max(0, width - size)), min(y, max(0, height - size))
         region = make_tile(
             width, height, x, y, min(size, width - x), min(size, height - y), halo, info.scale
@@ -533,9 +471,6 @@ def run_tile(
             device,
         )
         return output[:, oy : oy + tile.out_h, ox : ox + tile.out_w].copy()
-    # Cut out the tile's real pixels (core and halo, clamped to the image) and mirror
-    # them. A tile at the image edge keeps the padding it had, mirrored with the rest,
-    # so the output is the same region at the same coordinates.
     window = img_tensor[
         :, tile.halo_y : tile.halo_y + tile.halo_h, tile.halo_x : tile.halo_x + tile.halo_w
     ]
@@ -581,6 +516,15 @@ def _whole_frame_gave_up(model) -> bool:
     return callable(gave_up) and shape is not None and bool(gave_up(shape))
 
 
+def _call_whole_frame_shape(frame_shape, h: int, w: int, halo: int, expected_frames: int | None):
+    params = inspect.signature(frame_shape).parameters
+    if "expected_frames" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return frame_shape(h, w, halo, expected_frames=expected_frames)
+    return frame_shape(h, w, halo)
+
+
 def process_frame(
     img_tensor: torch.Tensor,
     model,
@@ -593,40 +537,64 @@ def process_frame(
     cancel_event: threading.Event,
     whole_frame: bool = True,
     torch_route: bool,
+    expected_frames: int | None = None,
+    background_compile: bool = False,
+    tile_size_state: list[int] | None = None,
 ) -> np.ndarray:
     """One (3, H, W) float32 frame in [0, 1] through ``model``: (H*s, W*s, 3) uint8 out.
 
-    With ``whole_frame``, a Core ML model that can run the frame in one call (SPAN) does so;
-    a frame whose whole-frame program is unavailable or rejected runs in tiles. Out of
-    memory halves the tile size, down to 4 pixels.
+    With ``whole_frame``, a Core ML model that can run the frame in one call (SPAN, or
+    measured PULSE checkpoints such as Live x2) does so; a frame whose whole-frame program
+    is unavailable or rejected runs in tiles. Out of memory halves the tile size, down to
+    4 pixels, and persists the reduced tile size into ``tile_size_state`` when provided.
     """
     _, h, w = img_tensor.shape
     scale = info.scale
     channels = info.out_channels
 
     def new_output() -> tuple[np.ndarray, np.ndarray]:
-        # A (C, H, W) view of (H, W, C) memory: callers get interleaved pixels without a
-        # transposing copy. Every tile overwrites its core before the frame is returned.
         hwc = np.empty((h * scale, w * scale, channels), dtype=np.uint8)
         return hwc, hwc.transpose(2, 0, 1)
 
+    base_tile_size = tile_size_state[0] if tile_size_state else tile_size
+    configure_scope = getattr(model, "configure_video_scope", None)
+    if callable(configure_scope):
+        configure_scope(
+            height=h,
+            width=w,
+            tile_size=base_tile_size,
+            halo=halo,
+            expected_frames=expected_frames,
+        )
+
     out_hwc, out_array = new_output()
-    current_tile_size = tile_size
+    current_tile_size = base_tile_size
     min_tile_size = 4
     frame_shape = getattr(model, "whole_frame_shape", None)
-    whole = bool(whole_frame and callable(frame_shape) and frame_shape(h, w, halo))
+    whole = bool(
+        whole_frame
+        and callable(frame_shape)
+        and _call_whole_frame_shape(frame_shape, h, w, halo, expected_frames)
+    )
     if whole:
         current_tile_size = max(w, h)
     elif torch_route:
         halo = effective_halo(getattr(model, "model", model), info.architecture, halo, min(h, w))
 
     while whole or current_tile_size >= min_tile_size:
+        deferred = False
+        deferred_compile = False
         try:
             tiles = list(generate_tiles(w, h, current_tile_size, halo, scale))
             prepare = getattr(model, "prepare_tiles", None)
             if callable(prepare):
                 prepare(current_tile_size, halo, (h, w) if whole else None)
-            if whole:
+            if background_compile:
+                defer = getattr(model, "defer_compile", None)
+                if callable(defer):
+                    deferred_compile = bool(defer())
+                    deferred = True
+            if whole and not deferred_compile:
                 set_cancel = getattr(model, "set_cancel_event", None)
                 if callable(set_cancel):
                     set_cancel(cancel_event)
@@ -648,17 +616,17 @@ def process_frame(
                     tile_size=current_tile_size,
                     torch_route=torch_route,
                 )
-                if whole and _whole_frame_gave_up(model):
-                    # A rejected or unavailable whole-frame Core ML program must use the
-                    # ordinary tiled route for this frame.
+                if whole and not deferred_compile and _whole_frame_gave_up(model):
                     raise _TilesInstead
                 out_array[
                     :, tile.out_y : tile.out_y + tile.out_h, tile.out_x : tile.out_x + tile.out_w
                 ] = core
+            if not whole and tile_size_state is not None:
+                tile_size_state[0] = current_tile_size
             return out_hwc
         except _TilesInstead:
             whole = False
-            current_tile_size = tile_size
+            current_tile_size = base_tile_size
             out_hwc, out_array = new_output()
             continue
         except (RuntimeError, MemoryError) as error:
@@ -668,7 +636,7 @@ def process_frame(
             gc.collect()
             if whole:
                 whole = False
-                current_tile_size = tile_size
+                current_tile_size = base_tile_size
             else:
                 previous = current_tile_size
                 current_tile_size //= 2
@@ -684,4 +652,9 @@ def process_frame(
                 ) from error
             out_hwc, out_array = new_output()
             continue
+        finally:
+            if deferred:
+                compile_deferred = getattr(model, "compile_deferred", None)
+                if callable(compile_deferred):
+                    compile_deferred()
     raise RuntimeError("Failed to process the frame.")

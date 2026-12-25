@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Hermes Reisner
+# SPDX-License-Identifier: MIT
+# Independent MIT reimplementation of the PULSE specification; see NOTICE.md.
+
 """Vendored PULSE network (MIT) and its Spandrel loader."""
 
 from .arch import PULSE

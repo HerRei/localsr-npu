@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Hermes Reisner
+# SPDX-License-Identifier: MIT
+# Independent MIT reimplementation of the PULSE specification; see NOTICE.md.
+
 # Spandrel detection and hyperparameter inference for PULSE checkpoints.
 
 from spandrel import Architecture, ArchSupport, ImageModelDescriptor, StateDict

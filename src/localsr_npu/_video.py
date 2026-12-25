@@ -1,16 +1,23 @@
-"""A short clip in, an upscaled clip out: an SDR decoder, the Upscaler and a plain PyAV writer.
+# Copyright (c) 2026 Hermes Reisner
+# SPDX-License-Identifier: AGPL-3.0-only
+# Licensed under GNU AGPL v3 only; see LICENSE and LICENSE-EXCEPTIONS.
 
-The decoder follows LocalSR's SDR colour rules (``src/localsr/core/video_io.py``, 0.8.0):
+"""A short clip in, an upscaled clip out: an SDR decoder, the Upscaler and a PyAV writer.
+
+The decoder follows LocalSR's SDR colour rules (``src/localsr/core/video_io.py``, 0.8.0 RC2):
 the frame's, then the stream's, then the container's colour tags; untagged HD video as
 BT.709 and SD as BT.601; full range for ``yuvj`` formats; display rotation and mirroring
-from the display matrix; non-square pixels widened to square ones. It does not
-deinterlace, does not use hardware decoders, and refuses HDR (PQ and HLG).
+from the display matrix (read once on frame 0 to avoid PyAV's ``side_data`` reference
+cycle); non-square pixels widened to square ones; optional hardware decode with software
+fallback; and refuses HDR (PQ and HLG).
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator
@@ -24,12 +31,12 @@ from ._upscaler import Upscaler
 
 __all__ = ["ClipResult", "VideoInfo", "probe", "read_frames", "upscale_clip"]
 
-# How many decoded and upscaled frames may wait ahead of the next step.
 PREFETCH_DEPTH = 2
 _OPEN_OPTIONS = {"protocol_whitelist": "file"}
-# Swscale's names for the AVCOL_SPC matrices LocalSR converts.
 _SWSCALE_MATRIX = {1: "ITU709", 4: "FCC", 5: "ITU601", 6: "SMPTE170M", 7: "SMPTE240M", 9: "BT2020"}
 _HDR_TRANSFERS = (16, 18)  # PQ (SMPTE ST 2084) and HLG (ARIB STD-B67)
+_FF_QP2LAMBDA = 118
+_DISABLED_HWACCEL = frozenset({"", "0", "false", "no", "off", "none"})
 
 
 def _av():
@@ -38,6 +45,33 @@ def _av():
     except ImportError as error:  # pragma: no cover - depends on the installation
         raise ImportError("Video files need PyAV: pip install 'localsr-npu[video]'.") from error
     return av
+
+
+def _default_hwaccel_device() -> str:
+    if sys.platform == "darwin":
+        return "videotoolbox"
+    if sys.platform == "win32":
+        return "d3d11va"
+    return "vaapi"
+
+
+def _open_input(av, path: str | os.PathLike[str], hwaccel: bool | str = False):
+    """Open an input container, optionally requesting hardware decode with software fallback."""
+    requested: str | None = None
+    if hwaccel is True:
+        requested = _default_hwaccel_device()
+    elif isinstance(hwaccel, str) and hwaccel.strip().lower() not in _DISABLED_HWACCEL:
+        requested = hwaccel.strip()
+
+    if requested:
+        try:
+            from av.codec.hwaccel import HWAccel
+
+            accel = HWAccel(device_type=requested, allow_software_fallback=True)
+            return av.open(str(path), options=_OPEN_OPTIONS, hwaccel=accel)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            pass
+    return av.open(str(path), options=_OPEN_OPTIONS)
 
 
 @dataclass(frozen=True)
@@ -66,7 +100,7 @@ class ClipResult:
     backend: str
     """The Upscaler's route, as :attr:`Upscaler.backend`."""
     compute_unit: str | None
-    """The Core ML unit of the last frame, as :attr:`Upscaler.compute_unit`."""
+    """The accelerator unit of the last frame, as :attr:`Upscaler.compute_unit`."""
 
     @property
     def fps(self) -> float:
@@ -152,6 +186,8 @@ def _is_yuv_format(frame) -> bool:
 def _square_pixel_width(stream, width: int) -> int:
     aspect = getattr(stream, "sample_aspect_ratio", None)
     if not aspect or aspect == 1:
+        aspect = getattr(getattr(stream, "codec_context", None), "sample_aspect_ratio", None)
+    if not aspect or aspect == 1:
         return width
     display_width = round(width * aspect)
     if display_width < 1 or display_width > width * 8:
@@ -181,16 +217,23 @@ def _display_transform(frame) -> tuple[int, bool]:
     if side_data is None:
         return 0, False
     matrix = np.frombuffer(bytes(side_data), dtype=np.int32).reshape(3, 3)
-    # FFmpeg/ISO BMFF stores [a b u; c d v; x y w]. The bottom-row x/y values are 16.16
-    # translations (iPhone MOVs use them to keep a rotated portrait in positive
-    # coordinates); they do not change the normalized pixels.
     if matrix[0, 2] or matrix[1, 2] or matrix[2, 2] != 1 << 30:
         raise ValueError("Video display transform includes unsupported perspective or scale.")
     return _display_turns(matrix[:2, :2].astype(float) / 65536)
 
 
-def _frame_rgb(stream, frame, stream_tags, reformatter) -> np.ndarray:
-    turns, flipped = _display_transform(frame)
+def _frame_rgb(
+    stream,
+    frame,
+    stream_tags,
+    reformatter,
+    *,
+    transform: tuple[int, bool] | None = None,
+) -> np.ndarray:
+    # Accessing frame.side_data in PyAV instantiates a SideDataContainer reference cycle
+    # that keeps 4K AVFrame buffers alive until cyclic GC runs. Callers pass ``transform``
+    # captured once from frame 0 so later frames release immediately by refcount.
+    turns, flipped = _display_transform(frame) if transform is None else transform
     width = _square_pixel_width(stream, frame.width)
     scale = (
         {"width": width, "height": frame.height, "interpolation": "BICUBIC"}
@@ -215,7 +258,8 @@ def _frame_rgb(stream, frame, stream_tags, reformatter) -> np.ndarray:
     else:
         conversion = {"format": "rgb24", **scale}
     rgb = reformatter.reformat(frame, **conversion).to_ndarray()
-    rgb = np.rot90(rgb, turns)
+    if turns:
+        rgb = np.rot90(rgb, turns)
     if flipped:
         rgb = np.fliplr(rgb)
     return np.ascontiguousarray(rgb)
@@ -240,7 +284,14 @@ def probe(path: str | os.PathLike[str]) -> VideoInfo:
         first = next(container.decode(stream), None)
         if first is None:
             raise ValueError(f"{Path(path).name} contains no decodable picture frames.")
-        rgb = _frame_rgb(stream, first, tags, av.video.reformatter.VideoReformatter())
+        transform = _display_transform(first)
+        rgb = _frame_rgb(
+            stream,
+            first,
+            tags,
+            av.video.reformatter.VideoReformatter(),
+            transform=transform,
+        )
         return VideoInfo(
             width=int(rgb.shape[1]),
             height=int(rgb.shape[0]),
@@ -250,36 +301,42 @@ def probe(path: str | os.PathLike[str]) -> VideoInfo:
         )
 
 
-def read_frames(path: str | os.PathLike[str]) -> Iterator[np.ndarray]:
+def read_frames(
+    path: str | os.PathLike[str],
+    *,
+    hwaccel: bool | str = False,
+) -> Iterator[np.ndarray]:
     """The clip's frames, in display order, as H x W x 3 uint8 RGB arrays.
+
+    Args:
+        path: Path to an SDR video file.
+        hwaccel: Optional hardware decoder (``True`` selects ``"videotoolbox"`` on macOS,
+            ``"d3d11va"`` on Windows, ``"vaapi"`` on Linux, always with software fallback).
 
     Raises:
         ValueError: The file has no video stream, or a frame is HDR.
     """
     av = _av()
-    with av.open(str(path), options=_OPEN_OPTIONS) as container:
+    with _open_input(av, path, hwaccel=hwaccel) as container:
         stream = next((s for s in container.streams if s.type == "video"), None)
         if stream is None:
             raise ValueError(f"{Path(path).name} has no video stream.")
-        stream.thread_type = "AUTO"
+        stream.codec_context.thread_type = "AUTO"
         tags = _capture_stream_color(stream)
-        # One reformatter for the stream keeps swscale's context and threads.
         reformatter = av.video.reformatter.VideoReformatter()
+        transform: tuple[int, bool] | None = None
         try:
             for frame in container.decode(stream):
-                yield _frame_rgb(stream, frame, tags, reformatter)
+                if transform is None:
+                    transform = _display_transform(frame)
+                yield _frame_rgb(stream, frame, tags, reformatter, transform=transform)
         finally:
-            stream.codec_context.flush_buffers()
+            with contextlib.suppress(Exception):
+                stream.codec_context.flush_buffers()
 
 
 def _prefetch(items: Iterable, depth: int) -> Generator:
-    """Run an iterator on a background thread, up to ``depth`` items ahead.
-
-    Decoding, upscaling and encoding then overlap instead of taking turns: the encoder and
-    large array copies release the GIL while the next frame runs on the Neural Engine or
-    GPU. Items and the producer's exception arrive in order; closing the consumer stops
-    the producer after its current item. (LocalSR's ``video_pipeline._prefetch``.)
-    """
+    """Run an iterator on a background thread, up to ``depth`` items ahead."""
     buffer: queue.Queue = queue.Queue(maxsize=depth)
     stopped = threading.Event()
     finished = object()
@@ -302,7 +359,7 @@ def _prefetch(items: Iterable, depth: int) -> Generator:
                     return
                 entry = None
             offer((finished, None))
-        except BaseException as error:  # re-raised by the consumer
+        except BaseException as error:
             offer((finished, error))
 
     worker = threading.Thread(target=produce, name="localsr-npu-prefetch", daemon=True)
@@ -327,6 +384,24 @@ def _prefetch(items: Iterable, depth: int) -> Generator:
 # Writing ----------------------------------------------------------------------------------
 
 
+def _encoder_defaults(codec: str, pixel_format: str | None, crf: int) -> tuple[str, dict[str, str]]:
+    """Default pixel format and stream options for software and VideoToolbox encoders."""
+    if codec == "ffv1":
+        return pixel_format or "bgr0", {}
+    if codec in {"libx264", "libx265", "libsvtav1"}:
+        return pixel_format or "yuv420p", {"crf": str(int(crf))}
+    if codec in {"h264_videotoolbox", "hevc_videotoolbox"}:
+        q = max(1, min(100, round(100 - int(crf) * 1.5)))
+        return pixel_format or "yuv420p", {
+            "allow_sw": "1",
+            "flags": "+qscale",
+            "global_quality": str(_FF_QP2LAMBDA * q),
+        }
+    if codec == "prores_videotoolbox":
+        return pixel_format or "yuv422p10le", {"allow_sw": "1"}
+    return pixel_format or "yuv420p", {}
+
+
 def upscale_clip(
     source: str | os.PathLike[str],
     destination: str | os.PathLike[str],
@@ -335,65 +410,128 @@ def upscale_clip(
     codec: str = "ffv1",
     pixel_format: str | None = None,
     crf: int = 18,
+    keep_audio: bool = False,
+    hwaccel: bool | str = False,
     upscaler: Upscaler | None = None,
     on_frame: Callable[[int, int], None] | None = None,
     **upscaler_options,
 ) -> ClipResult:
-    """Upscale every frame of ``source`` into ``destination``; picture only, no sound.
+    """Upscale every frame of ``source`` into ``destination``.
 
-    ``codec`` is any PyAV encoder. FFV1 (the default) is written as lossless RGB
-    (``bgr0``), so the file holds exactly the upscaled pixels; other encoders get 4:2:0
-    YUV unless ``pixel_format`` says otherwise, and ``crf`` for libx264, libx265 and
-    libsvtav1. The frame rate is the source's average rate (constant frame rate); colour
-    tags are not written. Pass an open ``upscaler`` to reuse a loaded model across clips;
-    otherwise one is made from ``model_path`` and ``upscaler_options`` and closed after.
-    ``on_frame(written, declared_total)`` is called after each frame.
-
-    Raises:
-        ValueError: Neither ``model_path`` nor ``upscaler`` is given, or the source is HDR
-            or has no video stream.
+    ``codec`` is any PyAV encoder: ``"ffv1"`` (lossless RGB ``bgr0``, default),
+    ``"libx264"``, ``"libx265"``, ``"libsvtav1"``, or macOS VideoToolbox hardware encoders
+    (``"h264_videotoolbox"``, ``"hevc_videotoolbox"``, ``"prores_videotoolbox"``). With
+    ``keep_audio=True``, compressed audio streams from ``source`` are copied losslessly into
+    ``destination`` without re-encoding.
     """
     if upscaler is None and model_path is None:
         raise ValueError("Give model_path or an open upscaler.")
+    src_path = Path(source)
+    dst_path = Path(destination)
+    if src_path.resolve() == dst_path.resolve():
+        raise ValueError("source and destination must not refer to the same file.")
     av = _av()
     info = probe(source)
+    expected = info.frame_count if info.frame_count > 0 else None
     rate = Fraction(info.fps).limit_denominator(1001 * 1000) if info.fps > 0 else Fraction(25)
     owned = upscaler is None
     if upscaler is not None:
         active = upscaler
     else:
         assert model_path is not None
-        active = Upscaler(model_path, **upscaler_options)
+        opts = dict(upscaler_options)
+        opts.setdefault("expected_frames", expected)
+        active = Upscaler(model_path, **opts)
     started = time.perf_counter()
     written = 0
+    succeeded = False
+    dst_existed_before = dst_path.exists()
     try:
         width, height = info.width * active.scale, info.height * active.scale
-        frames = _prefetch(read_frames(source), PREFETCH_DEPTH)
-        upscaled = _prefetch(active.upscale_frames(frames), PREFETCH_DEPTH)
+        pix_fmt, encoder_options = _encoder_defaults(codec, pixel_format, crf)
+        frames = _prefetch(read_frames(source, hwaccel=hwaccel), PREFETCH_DEPTH)
+        upscaled = _prefetch(
+            active.upscale_frames(frames, expected_frames=expected), PREFETCH_DEPTH
+        )
         try:
-            with av.open(str(destination), "w") as container:
-                stream = container.add_stream(codec, rate=rate)
-                stream.width, stream.height = width, height
-                stream.pix_fmt = pixel_format or ("bgr0" if codec == "ffv1" else "yuv420p")
+            with contextlib.ExitStack() as stack:
+                container = stack.enter_context(av.open(str(destination), "w"))
+                stream = container.add_stream(codec, rate=rate, options=encoder_options or None)
+                ctx = stream.codec_context
+                ctx.width, ctx.height = width, height
+                ctx.pix_fmt = pix_fmt
                 stream.time_base = 1 / rate
-                stream.thread_type = "AUTO"
-                if codec in {"libx264", "libx265", "libsvtav1"}:
-                    stream.options = {"crf": str(int(crf))}
+                ctx.thread_type = "AUTO"
+
+                audio_iter = None
+                audio_map: dict[int, object] = {}
+                pending_audio = None
+                if keep_audio:
+                    audio_source = stack.enter_context(av.open(str(source), options=_OPEN_OPTIONS))
+                    audio_streams = list(audio_source.streams.audio)
+                    for src_audio in audio_streams:
+                        try:
+                            audio_map[src_audio.index] = container.add_stream_from_template(
+                                src_audio
+                            )
+                        except Exception as error:  # noqa: BLE001
+                            codec_name = getattr(src_audio.codec_context, "name", "audio")
+                            raise ValueError(
+                                f"Destination container '{dst_path.suffix}' cannot copy "
+                                f"source audio codec '{codec_name}'; use .mkv or keep_audio=False."
+                            ) from error
+                    if audio_streams:
+                        audio_iter = iter(audio_source.demux(audio_streams))
+
+                def mux_audio_until(limit_seconds: float | None) -> None:
+                    nonlocal pending_audio
+                    if audio_iter is None:
+                        return
+                    while True:
+                        pkt = pending_audio
+                        if pkt is None:
+                            pkt = next(audio_iter, None)
+                            if pkt is None:
+                                return
+                        if pkt.dts is None:
+                            pending_audio = None
+                            continue
+                        if (
+                            limit_seconds is not None
+                            and pkt.time_base is not None
+                            and float(pkt.dts * pkt.time_base) > limit_seconds
+                        ):
+                            pending_audio = pkt
+                            return
+                        pending_audio = None
+                        pkt.stream = audio_map[pkt.stream.index]
+                        container.mux(pkt)
+
                 for rgb in upscaled:
                     frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
                     frame.pts = written
                     for packet in stream.encode(frame):
                         container.mux(packet)
                     written += 1
+                    mux_audio_until(float(written / rate))
                     if on_frame is not None:
                         on_frame(written, info.frame_count)
                 for packet in stream.encode():
                     container.mux(packet)
+                mux_audio_until(None)
+            succeeded = True
+        except BaseException:
+            if owned:
+                active.cancel()
+            raise
         finally:
             upscaled.close()
             frames.close()
+            if not succeeded and not dst_existed_before:
+                with contextlib.suppress(OSError):
+                    dst_path.unlink(missing_ok=True)
         return ClipResult(
-            output_path=str(Path(destination)),
+            output_path=str(dst_path),
             frames=written,
             seconds=time.perf_counter() - started,
             backend=active.backend,

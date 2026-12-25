@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Hermes Reisner
+# SPDX-License-Identifier: AGPL-3.0-only
+# Licensed under GNU AGPL v3 only; see LICENSE and LICENSE-EXCEPTIONS.
+
 """Reading a checkpoint: Spandrel's architectures plus PULSE, without running pickled code."""
 
 from __future__ import annotations

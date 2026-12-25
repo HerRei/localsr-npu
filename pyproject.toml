@@ -5,13 +5,24 @@ build-backend = "hatchling.build"
 [project]
 name = "localsr-npu"
 dynamic = ["version"]
-description = "LocalSR's Neural Engine upscaling as a library: Spandrel checkpoints through Core ML on Apple silicon, checked against PyTorch."
+description = "LocalSR's NPU upscaling as a library: Spandrel and PULSE checkpoints on Apple Neural Engine and Intel Core Ultra NPUs, checked against PyTorch."
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "LICENSE-EXCEPTIONS", "src/localsr_npu/_pulse/NOTICE.md"]
 authors = [{ name = "Hermes Reisner" }]
 requires-python = ">=3.11"
-keywords = ["super-resolution", "upscaling", "core-ml", "neural-engine", "apple-silicon", "spandrel"]
+keywords = [
+    "super-resolution",
+    "upscaling",
+    "npu",
+    "core-ml",
+    "neural-engine",
+    "apple-silicon",
+    "openvino",
+    "intel-npu",
+    "directml",
+    "spandrel",
+]
 classifiers = [
     # Keeps an accidental upload off PyPI: publishing is a separate decision.
     "Private :: Do Not Upload",
@@ -19,10 +30,14 @@ classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Multimedia :: Graphics",
     "Topic :: Multimedia :: Video",
     "Topic :: Scientific/Engineering :: Image Processing",
@@ -35,18 +50,37 @@ dependencies = [
     "safetensors>=0.4",
 ]
 
+[project.scripts]
+localsr-npu = "localsr_npu._cli:main"
+
 [project.optional-dependencies]
-# Core ML on macOS: conversion (coremltools) and the GIL-releasing runner (PyObjC).
+# Core ML on macOS Apple silicon: conversion (coremltools) and GIL-releasing runner (PyObjC).
 coreml = [
-    "coremltools>=9.0; sys_platform == 'darwin'",
-    "pyobjc-framework-CoreML>=10; sys_platform == 'darwin'",
+    "coremltools>=9.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "pyobjc-framework-CoreML>=10; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "tqdm",
 ]
-# read_frames, probe and upscale_clip.
+# Intel Core Ultra NPU (AI Boost) and Intel OpenVINO GPU on Linux and Windows x86_64.
+# Linux needs onnxruntime>=1.28 so /sys/class/accel NPUs enumerate.
+openvino = [
+    "onnx>=1.16",
+    "onnxruntime>=1.28; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "onnxruntime>=1.24; sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "onnxruntime-ep-openvino>=1.8; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+]
+intel-npu = ["localsr-npu[openvino]"]
+# Windows DirectML GPUs (separate extra because onnxruntime and onnxruntime-directml share one package name).
+directml = [
+    "onnx>=1.16",
+    "onnxruntime-directml>=1.24; sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
+# Single-image I/O in the CLI.
+image = ["pillow>=10"]
+# Video probe, decode and encode (read_frames, probe, upscale_clip).
 video = ["av>=14"]
 # tqdm: the conversion tests stub coremltools but keep its progress-bar lock.
 test = ["pytest>=8", "tqdm"]
-dev = ["localsr-npu[coreml,video,test]", "ruff>=0.15"]
+dev = ["localsr-npu[coreml,image,video,test]", "ruff>=0.15"]
 
 [project.urls]
 Homepage = "https://localsr.com"
@@ -76,6 +110,7 @@ testpaths = ["tests"]
 addopts = "-ra"
 markers = [
     "coreml: converts and runs real Core ML programs (macOS on Apple silicon only)",
+    "openvino: exports and runs ONNX / OpenVINO tests",
     "app: compares with the LocalSR app's own video path (needs LOCALSR_APP_SRC)",
 ]
 filterwarnings = [

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Hermes Reisner
+# SPDX-License-Identifier: AGPL-3.0-only
+# Licensed under GNU AGPL v3 only; see LICENSE and LICENSE-EXCEPTIONS.
+
 """A hard bound for work the engine does before a job's first tile or frame.
 
 Converting and compiling a model, opening a session on a driver and loading a
@@ -12,6 +16,8 @@ A thread cannot be stopped, so one that outlives its limit keeps running. At
 most one such thread exists per slot; while it runs, the slot refuses new work
 at once instead of piling a second compile on top of the first.
 """
+
+from __future__ import annotations
 
 import logging
 import threading
@@ -32,6 +38,7 @@ class PreparationTimeout(TimeoutError):
 
     def __init__(self, name: str, limit: float, *, busy: bool = False):
         self.name, self.limit, self.busy = name, limit, busy
+        self.allowed: float = limit
         super().__init__(
             f"{name} is still running from an earlier job"
             if busy
@@ -48,10 +55,12 @@ class _Box:
 
 _lock = threading.Lock()
 _abandoned: dict[str, threading.Thread] = {}
+_background: dict[str, threading.Thread] = {}
+_waited_out: set[threading.Thread] = set()
 
 
 def busy_slot(slot: str) -> bool:
-    """Whether a thread left behind by an earlier timeout or cancellation still runs."""
+    """Whether a thread left behind by an earlier timeout, cancellation or background task runs."""
     with _lock:
         thread = _abandoned.get(slot)
         if thread is not None and not thread.is_alive():
@@ -64,6 +73,59 @@ def abandoned_work_running() -> bool:
     """Whether any slot still has a thread left behind by a timeout or a cancellation."""
     with _lock:
         return any(thread.is_alive() for thread in _abandoned.values())
+
+
+def start_in_background(slot: str, work: Callable[[], Any]) -> bool:
+    """Run ``work`` on a helper thread that holds ``slot`` until it ends, without waiting.
+
+    Returns False, starting nothing, while the slot is busy. A job that meets the busy slot
+    meanwhile gets ``PreparationTimeout(busy=True)`` from ``bounded_preparation``.
+    """
+    with _lock:
+        thread = _abandoned.get(slot)
+        if thread is not None and thread.is_alive():
+            return False
+
+        def run() -> None:
+            try:
+                work()
+            except Exception:  # noqa: BLE001 - nobody waits for it
+                logger.debug("Background preparation failed", exc_info=True)
+            finally:
+                with _lock:
+                    if _abandoned.get(slot) is helper:
+                        del _abandoned[slot]
+                    if _background.get(slot) is helper:
+                        del _background[slot]
+                    _waited_out.discard(helper)
+
+        helper = threading.Thread(target=run, name=f"localsr-npu-prepare-{slot}", daemon=True)
+        _abandoned[slot] = helper
+        _background[slot] = helper
+        helper.start()
+    return True
+
+
+def wait_for_background(
+    slot: str, limit: float, *, cancel_event: threading.Event | None = None
+) -> None:
+    """Wait at most ``limit`` seconds for the slot's ``start_in_background`` work to end."""
+    end = time.monotonic() + limit
+    while True:
+        with _lock:
+            thread = _background.get(slot)
+            if thread is not None and thread in _waited_out:
+                return
+        if thread is None or not thread.is_alive():
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Cancelled")
+        left = end - time.monotonic()
+        if left <= 0:
+            with _lock:
+                _waited_out.add(thread)
+            return
+        thread.join(min(WAIT_SLICE_SECONDS, left))
 
 
 def bounded_preparation(
@@ -86,12 +148,7 @@ def bounded_preparation(
 
     Returns what ``work`` returns and re-raises what it raises. Raises
     ``InterruptedError`` when ``cancel_event`` is set, and ``PreparationTimeout``
-    at the limit or when the slot's earlier thread still runs. ``name`` says what
-    is being prepared and ``fallback`` what happens at the limit, as a clause
-    ("starts on the standard path", "the job stops"); both appear in the status message, which is sent at the start
-    and then every ``STATUS_INTERVAL_SECONDS``. ``on_late(kind, value)`` runs on
-    the helper thread if the work finishes after the caller gave up; ``kind`` is
-    "ok" or "error".
+    at the limit or when the slot's earlier thread still runs.
     """
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("Cancelled")
