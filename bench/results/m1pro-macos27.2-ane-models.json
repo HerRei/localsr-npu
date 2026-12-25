@@ -1,0 +1,80 @@
+{
+  "chip": "Apple M1 Pro (17 GB)",
+  "machine": "arm64",
+  "macos": "27.2",
+  "localsr_npu": "0.2.0",
+  "benchmarks": [
+    {
+      "id": "live_x2_720p",
+      "model": "live_x2_32x4_best.safetensors",
+      "architecture": "PULSE",
+      "scale": 2,
+      "halo": 0,
+      "input_size": [
+        1280,
+        720
+      ],
+      "output_size": [
+        2560,
+        1440
+      ],
+      "ane_backend": "mps+coreml",
+      "ane_compute_unit": "CPU_AND_NE",
+      "cold_first_frame_s": 3.487,
+      "ane_median_ms": 55.01,
+      "ane_fps": 18.18,
+      "mps_median_ms": 92.3,
+      "mps_fps": 10.83,
+      "ane_vs_mps_speedup": 1.68,
+      "ane_vs_cpu_fp32_psnr_db": 49.51
+    },
+    {
+      "id": "realplksr_4x",
+      "model": "4xNomosWebPhoto_RealPLKSR.pth",
+      "architecture": "PLKSR",
+      "scale": 4,
+      "halo": 16,
+      "input_size": [
+        512,
+        384
+      ],
+      "output_size": [
+        2048,
+        1536
+      ],
+      "ane_backend": "mps+coreml",
+      "ane_compute_unit": "CPU_AND_NE",
+      "cold_first_frame_s": 19.787,
+      "ane_median_ms": 900.49,
+      "ane_fps": 1.11,
+      "mps_median_ms": 1051.04,
+      "mps_fps": 0.95,
+      "ane_vs_mps_speedup": 1.17,
+      "ane_vs_cpu_fp32_psnr_db": 53.53
+    },
+    {
+      "id": "pulse_photo_s_4x",
+      "model": "4xLocalSRPhoto_PULSE-64x8.safetensors",
+      "architecture": "PULSE",
+      "scale": 4,
+      "halo": 16,
+      "input_size": [
+        640,
+        360
+      ],
+      "output_size": [
+        2560,
+        1440
+      ],
+      "ane_backend": "mps+coreml",
+      "ane_compute_unit": "CPU_AND_NE",
+      "cold_first_frame_s": 1.719,
+      "ane_median_ms": 110.51,
+      "ane_fps": 9.05,
+      "mps_median_ms": 123.37,
+      "mps_fps": 8.11,
+      "ane_vs_mps_speedup": 1.12,
+      "ane_vs_cpu_fp32_psnr_db": 59.92
+    }
+  ]
+}

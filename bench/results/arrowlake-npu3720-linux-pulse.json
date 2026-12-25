@@ -1,0 +1,117 @@
+{
+  "chip": "Intel Core Ultra 7 270K Plus (Arrow Lake NPU 3720)",
+  "npu_driver": "1.32.0",
+  "openvino_ep": "1.9.0",
+  "onnxruntime": "1.32.0",
+  "os": "Linux 7.3.8-300.fc45.x86_64",
+  "python": "3.13.13",
+  "localsr_npu": "0.2.0",
+  "dataset": "CC0 natural photo evaluation tiles (512x512 -> 2048x2048, 4x 288x288 windows)",
+  "ood_int8_to_fp16_npu_fallback_verified": true,
+  "benchmarks": [
+    {
+      "id": "photo_s_64x8",
+      "model": "4xLocalSRPhoto_PULSE-64x8.safetensors",
+      "architecture": "PULSE",
+      "scale": 4,
+      "input_size": [
+        512,
+        512
+      ],
+      "tiles_per_frame": 4,
+      "window_size": [
+        288,
+        288
+      ],
+      "output_size": [
+        2048,
+        2048
+      ],
+      "fp16_backend": "openvino-npu",
+      "fp16_compute_unit": "INTEL_NPU_FP16",
+      "fp16_cold_first_frame_s": 6.05,
+      "fp16_median_ms": 480.7,
+      "fp16_ms_per_tile": 120.17,
+      "fp16_fps": 2.08,
+      "fp16_vs_cpu_psnr_db": 61.92,
+      "cpu_median_ms": 2519.04,
+      "fp16_vs_cpu_speedup": 5.24,
+      "int8_backend": "openvino-npu",
+      "int8_compute_unit": "INTEL_NPU_INT8",
+      "int8_cold_first_frame_s": 6.2,
+      "int8_median_ms": 463.29,
+      "int8_ms_per_tile": 115.82,
+      "int8_fps": 2.16,
+      "int8_vs_cpu_psnr_db": 47.29,
+      "int8_vs_fp16_psnr_db": 47.29,
+      "int8_vs_fp16_speedup": 1.04,
+      "int8_vs_cpu_speedup": 5.44
+    },
+    {
+      "id": "photo_m_96x12",
+      "model": "4xLocalSRPhoto_PULSE-96x12.safetensors",
+      "architecture": "PULSE",
+      "scale": 4,
+      "input_size": [
+        512,
+        512
+      ],
+      "tiles_per_frame": 4,
+      "window_size": [
+        288,
+        288
+      ],
+      "output_size": [
+        2048,
+        2048
+      ],
+      "fp16_backend": "openvino-npu",
+      "fp16_compute_unit": "INTEL_NPU_FP16",
+      "fp16_cold_first_frame_s": 8.395,
+      "fp16_median_ms": 587.27,
+      "fp16_ms_per_tile": 146.82,
+      "fp16_fps": 1.7,
+      "fp16_vs_cpu_psnr_db": 62.36,
+      "cpu_median_ms": 4236.39,
+      "fp16_vs_cpu_speedup": 7.21,
+      "int8_backend": "openvino-npu",
+      "int8_compute_unit": "INTEL_NPU_INT8",
+      "int8_cold_first_frame_s": 8.063,
+      "int8_median_ms": 481.35,
+      "int8_ms_per_tile": 120.34,
+      "int8_fps": 2.08,
+      "int8_vs_cpu_psnr_db": 46.9,
+      "int8_vs_fp16_psnr_db": 46.91,
+      "int8_vs_fp16_speedup": 1.22,
+      "int8_vs_cpu_speedup": 8.8
+    },
+    {
+      "id": "photo_xs_48x6",
+      "model": "xs_pulse48_lens_dino_gan_s100_flat_x4.safetensors",
+      "architecture": "PULSE",
+      "scale": 4,
+      "input_size": [
+        512,
+        512
+      ],
+      "tiles_per_frame": 4,
+      "window_size": [
+        288,
+        288
+      ],
+      "output_size": [
+        2048,
+        2048
+      ],
+      "fp16_backend": "openvino-npu",
+      "fp16_compute_unit": "INTEL_NPU_FP16",
+      "fp16_cold_first_frame_s": 5.637,
+      "fp16_median_ms": 486.81,
+      "fp16_ms_per_tile": 121.7,
+      "fp16_fps": 2.05,
+      "fp16_vs_cpu_psnr_db": 61.22,
+      "cpu_median_ms": 2437.78,
+      "fp16_vs_cpu_speedup": 5.01
+    }
+  ]
+}

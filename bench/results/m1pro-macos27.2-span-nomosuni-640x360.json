@@ -1,7 +1,7 @@
 {
   "machine": "arm64",
   "macos": "27.2",
-  "localsr_npu": "0.1.0",
+  "localsr_npu": "0.2.0",
   "model": "4xNomosUni_span_multijpg.pth",
   "clip": {
     "frames": 48,
@@ -11,110 +11,110 @@
     ],
     "source": "pan_grain.mp4"
   },
-  "warmup_seconds": 9.267416499991668,
+  "warmup_seconds": 7.127864292007871,
   "runs": [
     {
       "path": "app",
-      "seconds": 4.996502291993238,
+      "seconds": 3.9023170840227976,
       "frames": 48,
-      "fps": 9.606720300502758,
+      "fps": 12.300384352805601,
       "backend": "mps+coreml",
       "compute_unit": "CPU_AND_NE"
     },
     {
       "path": "library",
-      "seconds": 4.337440124974819,
+      "seconds": 3.815634541970212,
       "frames": 48,
-      "fps": 11.066435182267481,
+      "fps": 12.579821120713277,
       "backend": "mps+coreml",
       "compute_unit": "CPU_AND_NE"
     },
     {
       "path": "app-pytorch",
-      "seconds": 7.815425709006377,
+      "seconds": 5.271014708036091,
       "frames": 48,
-      "fps": 6.141699990147119,
+      "fps": 9.10640600695348,
       "backend": "mps",
       "compute_unit": null
     },
     {
       "path": "pytorch",
-      "seconds": 8.52697541701491,
+      "seconds": 6.717059166985564,
       "frames": 48,
-      "fps": 5.629194134208452,
+      "fps": 7.145984396850432,
       "backend": "mps",
       "compute_unit": null
     },
     {
       "path": "library",
-      "seconds": 4.035053375002462,
+      "seconds": 3.8673274170141667,
       "frames": 48,
-      "fps": 11.895753423576636,
+      "fps": 12.411672150856878,
       "backend": "mps+coreml",
       "compute_unit": "CPU_AND_NE"
     },
     {
       "path": "app-pytorch",
-      "seconds": 6.708661249984289,
+      "seconds": 5.188436625001486,
       "frames": 48,
-      "fps": 7.154929755934899,
+      "fps": 9.251341679438216,
       "backend": "mps",
       "compute_unit": null
     },
     {
       "path": "pytorch",
-      "seconds": 8.267992667009821,
+      "seconds": 6.756064957997296,
       "frames": 48,
-      "fps": 5.805520388464441,
+      "fps": 7.1047274261597195,
       "backend": "mps",
       "compute_unit": null
     },
     {
       "path": "app",
-      "seconds": 4.653097250004066,
+      "seconds": 3.847286666976288,
       "frames": 48,
-      "fps": 10.315709606103344,
+      "fps": 12.476325305315711,
       "backend": "mps+coreml",
       "compute_unit": "CPU_AND_NE"
     },
     {
       "path": "app-pytorch",
-      "seconds": 6.909407209022902,
+      "seconds": 5.219263624981977,
       "frames": 48,
-      "fps": 6.947050383326292,
+      "fps": 9.196699658980293,
       "backend": "mps",
       "compute_unit": null
     },
     {
       "path": "pytorch",
-      "seconds": 8.186932167009218,
+      "seconds": 6.7692348749842495,
       "frames": 48,
-      "fps": 5.863002040425475,
+      "fps": 7.090904790050099,
       "backend": "mps",
       "compute_unit": null
     },
     {
       "path": "app",
-      "seconds": 4.775317458028439,
+      "seconds": 3.685519833001308,
       "frames": 48,
-      "fps": 10.051687750999807,
+      "fps": 13.023942937490892,
       "backend": "mps+coreml",
       "compute_unit": "CPU_AND_NE"
     },
     {
       "path": "library",
-      "seconds": 4.4080427500011865,
+      "seconds": 3.6349415840231813,
       "frames": 48,
-      "fps": 10.889186589668869,
+      "fps": 13.205164069479551,
       "backend": "mps+coreml",
       "compute_unit": "CPU_AND_NE"
     }
   ],
   "median_fps": {
-    "app": 10.051687750999807,
-    "library": 11.066435182267481,
-    "app-pytorch": 6.947050383326292,
-    "pytorch": 5.805520388464441
+    "app": 12.476325305315711,
+    "library": 12.579821120713277,
+    "app-pytorch": 9.196699658980293,
+    "pytorch": 7.1047274261597195
   },
   "frames_compared": 48,
   "frames_identical": 48,

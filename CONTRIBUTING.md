@@ -1,8 +1,10 @@
 # Contributing
 
-localsr-npu is the Neural Engine part of [LocalSR](https://github.com/HerRei/local-upscale)
-as a library. Its Core ML route is LocalSR's code, copied so that both produce the same
-pixels, so a change to that route belongs in LocalSR first and is copied here after.
+localsr-npu is the NPU and ONNX accelerator runtime of
+[LocalSR](https://github.com/HerRei/local-upscale) packaged as a standalone library. Its
+Core ML, OpenVINO and DirectML routes share LocalSR's gate and tiling contract so that
+both produce matching pixels; changes to shared runtime rules belong in LocalSR first and
+are ported here with matching tests.
 
 ## Setting up
 
@@ -16,19 +18,28 @@ python3 -m venv .venv
 .venv/bin/ruff format --check src tests bench
 ```
 
-The tests make their own tiny networks and clips; they download nothing. Off macOS, or
-without the `coreml` extra, the Core ML tests are skipped with the reason. The comparison
-with the LocalSR app (`tests/test_matches_app.py`) runs only when the app's source is
-importable; its docstring has the command.
+On Linux x86_64 (with an optional Intel Core Ultra NPU):
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/pip install -e ".[openvino,image,video,test]" ruff
+.venv/bin/python -m pytest
+```
+
+The tests build their own tiny networks and clips and download nothing. Hardware-specific
+tests skip with a reason when Core ML, OpenVINO or VideoToolbox is unavailable. The
+byte-for-byte comparison against the LocalSR app (`tests/test_matches_app.py`) runs when
+LocalSR's source is on `PYTHONPATH`; its docstring shows the command.
 
 ## Making a change
 
 Keep a change small enough to review. In the pull request, describe the problem, the
-resulting behaviour and the checks you ran, and say which Mac and macOS version you used.
-Add a regression test for a reproducible bug. A CPU run says nothing about the Neural
-Engine.
+resulting behaviour and the checks you ran, naming the hardware, OS and driver versions
+tested. Add a regression test for any reproducible bug. A CPU-only run does not verify a
+Neural Engine, Intel NPU or DirectML change.
 
-Do not commit checkpoints, converted Core ML programs, media or virtual environments.
+Do not commit checkpoints, compiled NPU/Core ML programs, media or virtual environments.
 
 ## Contributor licence agreement
 
@@ -36,7 +47,8 @@ localsr-npu is written and maintained by Hermes Reisner, who holds its copyright
 under the GNU AGPL v3 (only) with the section 7 terms in `LICENSE-EXCEPTIONS`. Contributions
 are accepted under the same agreement as LocalSR's, the
 [LocalSR contributor licence agreement](https://github.com/HerRei/local-upscale/blob/main/docs/legal/CLA.md),
-read with "localsr-npu" in place of "LocalSR". In short, for each contribution you:
+read with "localsr-npu" in place of "LocalSR". Under that agreement, for each contribution
+you:
 
 1. grant Hermes Reisner, and whoever takes over the project from him, a perpetual,
    worldwide, non-exclusive, royalty-free and irrevocable licence to use, copy, change,
