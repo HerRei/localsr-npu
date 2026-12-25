@@ -59,7 +59,7 @@ def accuracy_only_gates(monkeypatch) -> None:
     monkeypatch.setattr(
         coreml_runtime._CoreMLImage,
         "_time",
-        staticmethod(lambda function, synchronize=None, repeats=2: 1.0),
+        staticmethod(lambda function, synchronize=None, repeats=2, warm=False: 1.0),
     )
 
 

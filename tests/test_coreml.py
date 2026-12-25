@@ -315,6 +315,120 @@ def test_cancellation_stops_before_core_ml_runs(fake_coreml):
         run(converted)
 
 
+def test_native_runner_view_handles_non_monotonic_strides():
+    import ctypes
+
+    import numpy as np
+
+    # Shape (1, 3, 4, 5) stored channels-last in memory: batch stride (20) < 3 * channel stride!
+    # Total span is 1 + 0*20 + 2*1 + 3*15 + 4*3 = 60 floats (240 bytes), whereas strides[0]*shape[0] is only 20 floats!
+    backing = (ctypes.c_float * 60)(*range(60))
+
+    class Ptr:
+        def as_buffer(self, byte_count):
+            assert byte_count == 60 * 4
+            return memoryview(backing).cast("B")[:byte_count]
+
+    fake_array = SimpleNamespace(
+        shape=lambda: [1, 3, 4, 5],
+        strides=lambda: [20, 1, 15, 3],
+        dataPointer=lambda: Ptr(),
+    )
+    arr = coreml_runtime._NativeRunner._view(fake_array, np.float32)
+    assert arr.shape == (1, 3, 4, 5)
+    assert float(arr[0, 2, 3, 4]) == 59.0
+
+
+def test_program_install_replaces_cleanly_when_directory_already_exists(tmp_path, monkeypatch):
+    monkeypatch.setitem(
+        __import__("sys").modules, "coremltools", SimpleNamespace(__version__="9.0")
+    )
+    program = coreml_runtime._Program(tmp_path, "SPAN", "abc", (32, 32))
+    # Simulate an earlier timeout having created program.directory for verdicts.json.
+    program.directory.mkdir(parents=True)
+    program.verdicts_path.write_text("{}")
+    staging = tmp_path / ".staging-test"
+    bundle = staging / "model.mlmodelc"
+    bundle.mkdir(parents=True)
+    (bundle / "coremldata.bin").write_bytes(b"ok")
+    program._install(staging)
+    assert (program.compiled / "coremldata.bin").read_bytes() == b"ok"
+    assert not (program.compiled / "model.mlmodelc").exists()
+
+
+def test_background_compile_whole_frame_span_activates_whole_frame_next(tmp_path, monkeypatch):
+    from localsr_npu._frames import process_frame
+    from localsr_npu._model import describe
+
+    desc = tiny_descriptor("SPAN")
+    info = describe(desc, "tiny_span.safetensors")
+    bg_shapes = []
+
+    class BgProgram(FakeProgram):
+        def __init__(self, root, architecture, identity, shape):
+            super().__init__(root, architecture, identity, shape)
+            self.compiled = tmp_path / f"{shape[0]}x{shape[1]}.mlmodelc"
+
+        def compile_in_child(self, source, input_channels):
+            bg_shapes.append(self.shape)
+            self.compiled.mkdir(parents=True, exist_ok=True)
+            (self.compiled / "coremldata.bin").write_bytes(b"ok")
+
+    monkeypatch.setattr(coreml_runtime, "_Program", BgProgram)
+    monkeypatch.setattr(
+        coreml_runtime,
+        "_load_compiled",
+        lambda path, unit: FakeRunner(unit, "match", lambda x: desc.model(x).detach()),
+    )
+    monkeypatch.setattr(
+        coreml_runtime._CoreMLImage,
+        "_time",
+        staticmethod(lambda function, synchronize=None, repeats=2, warm=False: 1.0),
+    )
+    monkeypatch.setattr(coreml_runtime, "start_in_background", lambda slot, work: (work(), True)[1])
+
+    wrapped = CoreMLImageDescriptor(
+        desc, units=(NEURAL_ENGINE,), identity="bg-span", cache_dir=tmp_path
+    )
+    frame = image(48, 64)
+    cancel = threading.Event()
+    # Frame 1: runs on PyTorch while compiling the whole-frame (80, 96) program in background.
+    out1 = process_frame(
+        frame,
+        wrapped,
+        info,
+        torch.device("cpu"),
+        torch.float32,
+        tile_size=256,
+        halo=16,
+        cancel_event=cancel,
+        whole_frame=True,
+        torch_route=False,
+        background_compile=True,
+    )
+    assert out1.shape == (96, 128, 3)
+    assert bg_shapes == [(80, 96)]
+    assert wrapped.active_unit is None
+
+    # Frame 2: immediately picks up the compiled whole-frame (80, 96) program on NEURAL_ENGINE!
+    out2 = process_frame(
+        frame,
+        wrapped,
+        info,
+        torch.device("cpu"),
+        torch.float32,
+        tile_size=256,
+        halo=16,
+        cancel_event=cancel,
+        whole_frame=True,
+        torch_route=False,
+        background_compile=True,
+    )
+    assert out2.shape == (96, 128, 3)
+    assert wrapped.active_unit == NEURAL_ENGINE
+    assert bg_shapes == [(80, 96)]
+
+
 @pytest.mark.skipif(not coreml_available(), reason="needs Core ML on Apple silicon")
 def test_real_conversion_runs_and_matches_pytorch(tmp_path, monkeypatch):
     from spandrel.architectures.SPAN import SPAN

@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-build:
+    name: Lint & Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Install lint tools
+        run: uv venv && uv pip install ruff
+      - name: Ruff check
+        run: uv run ruff check src tests bench
+      - name: Ruff format check
+        run: uv run ruff format --check src tests bench
+      - name: Build wheel and sdist
+        run: |
+          uv build
+          uv run python -c "
+          import zipfile, glob
+          wheels = glob.glob('dist/*.whl')
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert 'localsr_npu/_npu_int8_qparams.json' in names, names
+          assert 'localsr_npu/_pulse/NOTICE.md' in names or any('NOTICE.md' in n for n in names), names
+          "
+
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            python: "3.12"
+            extras: "coreml,image,video,test"
+          - os: ubuntu-24.04
+            python: "3.11"
+            extras: "openvino,image,video,test"
+          - os: ubuntu-24.04
+            python: "3.13"
+            extras: "openvino,image,video,test"
+          - os: windows-2025
+            python: "3.12"
+            extras: "directml,image,video,test"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Set up Python ${{ matrix.python }}
+        run: uv python install ${{ matrix.python }}
+      - name: Install dependencies
+        shell: bash
+        run: |
+          uv venv --python ${{ matrix.python }}
+          if [[ "${{ matrix.os }}" == ubuntu-* || "${{ matrix.os }}" == windows-* ]]; then
+            uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+            uv pip install -e ".[${{ matrix.extras }}]" --extra-index-url https://download.pytorch.org/whl/cpu
+          else
+            uv pip install -e ".[${{ matrix.extras }}]"
+          fi
+      - name: Show detected devices
+        shell: bash
+        run: uv run localsr-npu devices
+      - name: Run pytest
+        shell: bash
+        run: uv run pytest

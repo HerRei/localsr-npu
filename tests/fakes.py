@@ -16,8 +16,9 @@ from localsr_npu import _preparation as preparation
 
 @pytest.fixture(autouse=True)
 def private_cache(monkeypatch, tmp_path):
-    """No test reads or writes the user's own Core ML cache."""
+    """No test reads or writes the user's own Core ML or ONNX cache."""
     monkeypatch.setattr(coreml_runtime, "default_cache_directory", lambda: tmp_path / "coreml")
+    monkeypatch.setenv("LOCALSR_ONNX_GATE_CACHE", str(tmp_path / "onnx"))
 
 
 class FakeProgram:
@@ -47,6 +48,9 @@ class FakeProgram:
         FakeProgram.conversions += 1
         if FakeProgram.fail_conversion:
             raise RuntimeError("unsupported op")
+
+    def compile_in_child(self, source, input_channels):
+        self.ensure_compiled(source, input_channels)
 
 
 class FakeRunner:

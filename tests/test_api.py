@@ -26,12 +26,21 @@ def cache(tmp_path):
     return tmp_path / "coreml"
 
 
-def test_available_is_the_core_ml_check():
-    assert localsr_npu.available() is coreml_available()
+def test_available_matches_platform_npu_backends():
+    from localsr_npu._openvino import intel_npu_available
+
+    assert localsr_npu.available() is bool(coreml_available() or intel_npu_available())
+
+
+def test_devices_lists_accelerators_and_cpu():
+    listed = localsr_npu.devices()
+    assert listed and listed[-1].id == "cpu" and listed[-1].usable
+    assert all(entry.kind in {"npu", "gpu", "cpu"} for entry in listed)
 
 
 def test_the_public_names():
     assert set(localsr_npu.__all__) == {
+        "AcceleratorInfo",
         "ClipResult",
         "ModelInfo",
         "UnsupportedCheckpointError",
@@ -39,11 +48,12 @@ def test_the_public_names():
         "VideoInfo",
         "__version__",
         "available",
+        "devices",
         "probe",
         "read_frames",
         "upscale_clip",
     }
-    assert localsr_npu.__version__ == "0.1.0"
+    assert localsr_npu.__version__ == "0.2.0"
 
 
 def test_a_frame_is_upscaled_on_the_cpu(tmp_path, cache):
